@@ -22,10 +22,9 @@ umask 077
 #     1.3: 进阶转发添加完成后按任意键返回菜单 (方向键不会串到下一次菜单输入)
 #     1.4: 修复 [5] 删除落地节点永远失败 (jq 过滤器少引号 → relay/0 is not defined);
 #          落地关系/对接列表改显示自定义节点名; 校验失败时打印 sing-box 原话
-#     1.79.18: SNI 预设防偷流 —— Reality 的 dest 在共享 CDN 后面会被人当 CDN 入口
-#           中转下大文件, 预设移除包仓库(pypi/crates/debian/alpine/rubygems/brew/
-#           rust-lang/cpan/mozilla)与大厂 CDN(amd/microsoft), 改为大学/学校站
-#           (新增奶云同款新加坡/日本学校站 14 个 + www.swift.org, 共 25 个);
+#     1.79.19: SNI 预设恢复包仓库/大厂 CDN 域名(不删除, 仅注释提示防偷流风险),
+#           与 1.79.18 新增的学校站并存, 共 36 个。
+#     1.79.18: SNI 预设新增奶云同款新加坡/日本学校站 14 个 + www.swift.org;
 #           默认 SNI 与各保底回退由 www.amd.com 改为 www.kyoto-u.ac.jp。
 #     1.79.17: Snell 节点接入 [5] 修改节点配置 —— 之前 variant 判定为 unsupported,
 #           名称/连接地址/认证信息全被拒 (只有端口能改, 因为改端口走独立的 _modify_port)。
@@ -275,7 +274,7 @@ umask 077
 #     1.6: 规则整理时 reject 规则恒排第一 (供"拒绝 QUIC"这类动作规则常驻); 绑定入口不再删 reject 规则
 #     1.5: 进阶转发菜单重排 (8=分流管理 / R=清空 / 9=WARP / 10=端口转发, 四组分区);
 #          中转规则与 WARP 接管规则顺序规范化 + 仅分流入入口补直连兜底, 两套互不抢占
-export SCRIPT_VERSION="1.79.18"
+export SCRIPT_VERSION="1.79.19"
 export DEFAULT_SNI="www.kyoto-u.ac.jp"
 export WS_EARLY_DATA_SIZE="2560"
 export WS_EARLY_DATA_HEADER="Sec-WebSocket-Protocol"
@@ -11199,15 +11198,27 @@ _show_more_protocols_menu() {
 
 # SX: 伪装域名(SNI)优选 —— 设定后成为所有直连创建流程的默认 SNI
 # 预设列表: 只选"国内可直连 + TLS1.3 + 不带 SNI 白名单"的真实站点
-# 防偷流: Reality 的 dest 在共享 CDN 后面会被人当 CDN 入口中转下大文件,
-# 故预设只留大学/学校站; 包仓库(pypi/crates/debian/alpine 等)与大厂 CDN(amd/microsoft)已移除
+# 防偷流提示: Reality 的 dest 在共享 CDN 后面会被人当 CDN 入口中转下大文件,
+# 包仓库(pypi/crates/debian/alpine 等)与大厂 CDN(amd/microsoft)风险高, 慎选;
+# 大学/学校站相对保险。预设保留全部, 由使用者按需选。
 _SNI_PRESETS=(
-    "www.kyoto-u.ac.jp"
-    "www.cornell.edu"
+    "www.amd.com"
+    "www.microsoft.com"
+    "pypi.org"
+    "crates.io"
+    "addons.mozilla.org"
+    "deb.debian.org"
+    "dl-cdn.alpinelinux.org"
+    "rubygems.org"
+    "formulae.brew.sh"
+    "static.rust-lang.org"
+    "cpan.org"
     "www.stanford.edu"
     "www.harvard.edu"
+    "www.cornell.edu"
     "www.cam.ac.uk"
     "www.ethz.ch"
+    "www.kyoto-u.ac.jp"
     "www.nus.edu.sg"
     "www.hku.hk"
     "www.hkust.edu.hk"
@@ -11344,12 +11355,23 @@ _sni_preset_list() {
         return 0
     fi
     cat <<'LIST'
-www.kyoto-u.ac.jp
-www.cornell.edu
+www.amd.com
+www.microsoft.com
+pypi.org
+crates.io
+addons.mozilla.org
+deb.debian.org
+dl-cdn.alpinelinux.org
+rubygems.org
+formulae.brew.sh
+static.rust-lang.org
+cpan.org
 www.stanford.edu
 www.harvard.edu
+www.cornell.edu
 www.cam.ac.uk
 www.ethz.ch
+www.kyoto-u.ac.jp
 www.nus.edu.sg
 www.hku.hk
 www.hkust.edu.hk
@@ -11412,14 +11434,14 @@ _sni_preset_menu() {
         done
         echo ""
         echo -e "    ${YELLOW}注: 显示 = 总耗时 (TLS+HTTP), 排序也按它${NC}"
-        echo -e "    ${GREEN}[22]${NC} 重新实测全部 (更新排序)"
+        echo -e "    ${GREEN}[R]${NC} 重新实测全部 (更新排序)"
         echo -e "    ${YELLOW}[0]${NC} 返回"
         echo ""
         local c
-        read -p "  选编号即设为默认 [1-$n / 22 / 0]: " c
+        read -p "  选编号即设为默认 [1-$n / R / 0]: " c
         case "$c" in
             0) return ;;
-            22) _sni_probe_all_save; _pause_back; continue ;;
+            R|r) _sni_probe_all_save; _pause_back; continue ;;
             *)
                 if [[ "$c" =~ ^[0-9]+$ ]] && [ "$c" -ge 1 ] && [ "$c" -le "$n" ]; then
                     local pick="${rows[$((c-1))]}"
