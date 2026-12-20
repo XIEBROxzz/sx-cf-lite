@@ -22,6 +22,11 @@ umask 077
 #     1.3: 进阶转发添加完成后按任意键返回菜单 (方向键不会串到下一次菜单输入)
 #     1.4: 修复 [5] 删除落地节点永远失败 (jq 过滤器少引号 → relay/0 is not defined);
 #          落地关系/对接列表改显示自定义节点名; 校验失败时打印 sing-box 原话
+#     1.79.18: SNI 预设防偷流 —— Reality 的 dest 在共享 CDN 后面会被人当 CDN 入口
+#           中转下大文件, 预设移除包仓库(pypi/crates/debian/alpine/rubygems/brew/
+#           rust-lang/cpan/mozilla)与大厂 CDN(amd/microsoft), 改为大学/学校站
+#           (新增奶云同款新加坡/日本学校站 14 个 + www.swift.org, 共 25 个);
+#           默认 SNI 与各保底回退由 www.amd.com 改为 www.kyoto-u.ac.jp。
 #     1.79.17: Snell 节点接入 [5] 修改节点配置 —— 之前 variant 判定为 unsupported,
 #           名称/连接地址/认证信息全被拒 (只有端口能改, 因为改端口走独立的 _modify_port)。
 #           现在能改: 名称 / 客户端连接地址 / 端口 / PSK / 协议版本 v5<->v6。
@@ -270,8 +275,8 @@ umask 077
 #     1.6: 规则整理时 reject 规则恒排第一 (供"拒绝 QUIC"这类动作规则常驻); 绑定入口不再删 reject 规则
 #     1.5: 进阶转发菜单重排 (8=分流管理 / R=清空 / 9=WARP / 10=端口转发, 四组分区);
 #          中转规则与 WARP 接管规则顺序规范化 + 仅分流入入口补直连兜底, 两套互不抢占
-export SCRIPT_VERSION="1.79.17"
-export DEFAULT_SNI="www.amd.com"
+export SCRIPT_VERSION="1.79.18"
+export DEFAULT_SNI="www.kyoto-u.ac.jp"
 export WS_EARLY_DATA_SIZE="2560"
 export WS_EARLY_DATA_HEADER="Sec-WebSocket-Protocol"
 SELF_SCRIPT_PATH="$(readlink -f "$0")"
@@ -7418,8 +7423,8 @@ _view_nodes() {
             "vless")
                 # [资源优化] 合并 VLESS 关键字段读取，避免循环内多次 jq
                 local _vless_fields
-                # [加固] 智能回溯 SNI: 优先 .tls.server_name, 备选 .tls.reality.handshake.server, 保底 www.amd.com
-            _vless_fields=$(echo "$node" | jq -r '[.users[0].uuid, (.users[0].flow // ""), (.tls.reality.enabled // false | tostring), (.transport.type // ""), (.tls.enabled // false | tostring), (.tls.server_name // .tls.reality.handshake.server // "www.amd.com"), (.tls.certificate_path // ""), (.transport.path // ""), (.transport.service_name // "")] | @tsv')
+                # [加固] 智能回溯 SNI: 优先 .tls.server_name, 备选 .tls.reality.handshake.server, 保底 www.kyoto-u.ac.jp
+            _vless_fields=$(echo "$node" | jq -r '[.users[0].uuid, (.users[0].flow // ""), (.tls.reality.enabled // false | tostring), (.transport.type // ""), (.tls.enabled // false | tostring), (.tls.server_name // .tls.reality.handshake.server // "www.kyoto-u.ac.jp"), (.tls.certificate_path // ""), (.transport.path // ""), (.transport.service_name // "")] | @tsv')
             IFS=$'\t' read -r uuid flow is_reality transport_type tls_enabled tls_sn cert_path ws_path grpc_service_name <<< "$_vless_fields"
                 
                 # [加固] 确保 Reality 模式下的流量控制字段非空 (v2rayN 要求)
@@ -7514,7 +7519,7 @@ _view_nodes() {
                 # [资源优化] 合并2次jq为1次
                 local pw sn
                 # [加固] 允许 server_name 回溯
-                IFS=$'\t' read -r pw sn <<< "$(echo "$node" | jq -r '[.users[0].password, (.tls.server_name // "www.amd.com")] | @tsv')"
+                IFS=$'\t' read -r pw sn <<< "$(echo "$node" | jq -r '[.users[0].password, (.tls.server_name // "www.kyoto-u.ac.jp")] | @tsv')"
                 local skip_verify=$(_get_proxy_field "$proxy_name_to_find" ".skip-cert-verify")
                 local insecure_param=""
                 if [ "$skip_verify" == "true" ]; then
@@ -10829,7 +10834,7 @@ _add_trio_quick() {
 
     export BATCH_MODE="true"
     export BATCH_IP="$server_ip"
-    export BATCH_SNI="${DEFAULT_SNI:-www.amd.com}"
+    export BATCH_SNI="${DEFAULT_SNI:-www.kyoto-u.ac.jp}"
     export BATCH_HY2_OBFS="none"
     export BATCH_HY2_HOP=""
     export BATCH_PORT="$in_port"
@@ -11194,28 +11199,34 @@ _show_more_protocols_menu() {
 
 # SX: 伪装域名(SNI)优选 —— 设定后成为所有直连创建流程的默认 SNI
 # 预设列表: 只选"国内可直连 + TLS1.3 + 不带 SNI 白名单"的真实站点
+# 防偷流: Reality 的 dest 在共享 CDN 后面会被人当 CDN 入口中转下大文件,
+# 故预设只留大学/学校站; 包仓库(pypi/crates/debian/alpine 等)与大厂 CDN(amd/microsoft)已移除
 _SNI_PRESETS=(
-    "www.amd.com"
-    "www.microsoft.com"
-    "pypi.org"
-    "crates.io"
-    "addons.mozilla.org"
-    "deb.debian.org"
-    "dl-cdn.alpinelinux.org"
-    "rubygems.org"
-    "formulae.brew.sh"
-    "static.rust-lang.org"
-    "cpan.org"
+    "www.kyoto-u.ac.jp"
+    "www.cornell.edu"
     "www.stanford.edu"
     "www.harvard.edu"
-    "www.cornell.edu"
     "www.cam.ac.uk"
     "www.ethz.ch"
-    "www.kyoto-u.ac.jp"
     "www.nus.edu.sg"
     "www.hku.hk"
     "www.hkust.edu.hk"
     "www.utoronto.ca"
+    "a-star.edu.sg"
+    "hci.edu.sg"
+    "ite.edu.sg"
+    "np.edu.sg"
+    "ri.edu.sg"
+    "acjc.moe.edu.sg"
+    "acsindep.moe.edu.sg"
+    "shingaku.mynavi.jp"
+    "kango.mynavi.jp"
+    "www.ipmu.jp"
+    "www.yozemi.ac.jp"
+    "www.ecc.co.jp"
+    "www.hosei.ac.jp"
+    "www.jpf.go.jp"
+    "www.swift.org"
 )
 
 # SX: 测单个域名的 443 握手 + 延迟 (TLS 握手耗时 ms)
@@ -11333,27 +11344,31 @@ _sni_preset_list() {
         return 0
     fi
     cat <<'LIST'
-www.amd.com
-www.microsoft.com
-pypi.org
-crates.io
-addons.mozilla.org
-deb.debian.org
-dl-cdn.alpinelinux.org
-rubygems.org
-formulae.brew.sh
-static.rust-lang.org
-cpan.org
+www.kyoto-u.ac.jp
+www.cornell.edu
 www.stanford.edu
 www.harvard.edu
-www.cornell.edu
 www.cam.ac.uk
 www.ethz.ch
-www.kyoto-u.ac.jp
 www.nus.edu.sg
 www.hku.hk
 www.hkust.edu.hk
 www.utoronto.ca
+a-star.edu.sg
+hci.edu.sg
+ite.edu.sg
+np.edu.sg
+ri.edu.sg
+acjc.moe.edu.sg
+acsindep.moe.edu.sg
+shingaku.mynavi.jp
+kango.mynavi.jp
+www.ipmu.jp
+www.yozemi.ac.jp
+www.ecc.co.jp
+www.hosei.ac.jp
+www.jpf.go.jp
+www.swift.org
 LIST
 }
 

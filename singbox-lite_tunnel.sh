@@ -19,7 +19,7 @@ umask 077
 
 # 基础路径定义
 export SCRIPT_VERSION="1.0"
-export DEFAULT_SNI="www.amd.com"
+export DEFAULT_SNI="www.kyoto-u.ac.jp"
 export WS_EARLY_DATA_SIZE="2560"
 export WS_EARLY_DATA_HEADER="Sec-WebSocket-Protocol"
 SELF_SCRIPT_PATH="$(readlink -f "$0")"

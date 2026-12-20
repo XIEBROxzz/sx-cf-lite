@@ -1676,7 +1676,7 @@ _landing_config() {
                 if [ -z "$sni" ] && [ -f "$MAIN_CLASH_YAML" ]; then
                     sni=$(${YQ_BINARY} eval ".proxies[] | select(.port == $port) | .servername // .sni" "$MAIN_CLASH_YAML" 2>/dev/null | head -n 1)
                 fi
-                [ -z "$sni" ] || [ "$sni" == "null" ] && sni="www.amd.com" # 极简保底
+                [ -z "$sni" ] || [ "$sni" == "null" ] && sni="www.kyoto-u.ac.jp" # 极简保底
 
                 local utls_json='{"enabled":true,"fingerprint":"chrome"}'
                 
@@ -1736,7 +1736,7 @@ _landing_config() {
                 if [ -z "$sni" ] && [ -f "$MAIN_CLASH_YAML" ]; then
                     sni=$(${YQ_BINARY} eval ".proxies[] | select(.port == $port) | .sni // .servername" "$MAIN_CLASH_YAML" 2>/dev/null | head -n 1)
                 fi
-                [ -z "$sni" ] || [ "$sni" == "null" ] && sni="www.amd.com"
+                [ -z "$sni" ] || [ "$sni" == "null" ] && sni="www.kyoto-u.ac.jp"
                 outbound_json=$(echo "$outbound_json" | jq --arg sni "$sni" '.tls = {enabled:true, server_name:$sni, insecure:true}')
             fi
             
@@ -1764,7 +1764,7 @@ _landing_config() {
             if [ -z "$sni" ] && [ -f "$MAIN_CLASH_YAML" ]; then
                 sni=$(${YQ_BINARY} eval ".proxies[] | select(.port == $port) | .sni" "$MAIN_CLASH_YAML" 2>/dev/null | head -n 1)
             fi
-            [ -z "$sni" ] || [ "$sni" == "null" ] && sni="www.amd.com"
+            [ -z "$sni" ] || [ "$sni" == "null" ] && sni="www.kyoto-u.ac.jp"
 
             outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --arg pw "$password" --arg sni "$sni" \
                 '{"type":"hysteria2","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"password":$pw,"tls":{"enabled":true,"server_name":$sni,"insecure":true,"alpn":["h3"]}}')
@@ -1784,7 +1784,7 @@ _landing_config() {
             if [ -z "$sni" ] && [ -f "$MAIN_CLASH_YAML" ]; then
                 sni=$(${YQ_BINARY} eval ".proxies[] | select(.port == $port) | .sni" "$MAIN_CLASH_YAML" 2>/dev/null | head -n 1)
             fi
-            [ -z "$sni" ] || [ "$sni" == "null" ] && sni="www.amd.com"
+            [ -z "$sni" ] || [ "$sni" == "null" ] && sni="www.kyoto-u.ac.jp"
 
             outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --arg u "$uuid" --arg pw "$password" --arg sni "$sni" --arg cc "$cc" \
                 '{"type":"tuic","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"uuid":$u,"password":$pw,"congestion_control":$cc,"tls":{"enabled":true,"server_name":$sni,"insecure":true,"alpn":["h3"]}}')
@@ -1797,7 +1797,7 @@ _landing_config() {
             if [ -z "$sni" ] && [ -f "$MAIN_CLASH_YAML" ]; then
                 sni=$(${YQ_BINARY} eval ".proxies[] | select(.port == $port) | .sni" "$MAIN_CLASH_YAML" 2>/dev/null | head -n 1)
             fi
-            [ -z "$sni" ] || [ "$sni" == "null" ] && sni="www.amd.com"
+            [ -z "$sni" ] || [ "$sni" == "null" ] && sni="www.kyoto-u.ac.jp"
             outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --arg pw "$password" --arg sni "$sni" \
                 '{"type":"anytls","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"password":$pw,"tls":{"enabled":true,"server_name":$sni,"insecure":true}}')
             ;;
