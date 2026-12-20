@@ -22,6 +22,16 @@ umask 077
 #     1.3: 进阶转发添加完成后按任意键返回菜单 (方向键不会串到下一次菜单输入)
 #     1.4: 修复 [5] 删除落地节点永远失败 (jq 过滤器少引号 → relay/0 is not defined);
 #          落地关系/对接列表改显示自定义节点名; 校验失败时打印 sing-box 原话
+#     1.79.20: 审计修复批 (2026-12-20 只读审计 singbox.sh 部分):
+#           入站合并同 tag 新覆盖旧, inbound/UUID/密码/WS路径生成失败中止不写文件;
+#           TUIC/SS YAML 改用暴露端口, BATCH_LINK_PORT 仅批量模式生效且批量结束清理,
+#           修改/刷新以 metadata clientPort 保存暴露端口 (存量从链接/YAML 恢复);
+#           修改确认只认 y/Y, 三合一/建节点端口/子菜单 read EOF 不再当回车或死循环;
+#           sing-box 包先下载落盘校验 SHA256 再解压; CLI 未知参数报错不进菜单,
+#           install-singbox/ensure-singbox 可达; 改端口名称/tag 精确 token 替换
+#           (443 不误改 4433); 删除全部改 D 键 (节点<99 时 99 兼容, >=99 时 99 可单删);
+#           编号 08/09 按十进制; HY2 查 UDP、SS 查 TCP+UDP 冲突;
+#           全局/Argo 删除子步骤查返回值再报结果; tag/节点名拼 jq 改 --arg/--argjson。
 #     1.79.19: SNI 预设恢复包仓库/大厂 CDN 域名(不删除, 仅注释提示防偷流风险),
 #           与 1.79.18 新增的学校站并存, 共 36 个。
 #     1.79.18: SNI 预设新增奶云同款新加坡/日本学校站 14 个 + www.swift.org;
@@ -274,7 +284,7 @@ umask 077
 #     1.6: 规则整理时 reject 规则恒排第一 (供"拒绝 QUIC"这类动作规则常驻); 绑定入口不再删 reject 规则
 #     1.5: 进阶转发菜单重排 (8=分流管理 / R=清空 / 9=WARP / 10=端口转发, 四组分区);
 #          中转规则与 WARP 接管规则顺序规范化 + 仅分流入入口补直连兜底, 两套互不抢占
-export SCRIPT_VERSION="1.79.19"
+export SCRIPT_VERSION="1.79.20"
 export DEFAULT_SNI="www.kyoto-u.ac.jp"
 export WS_EARLY_DATA_SIZE="2560"
 export WS_EARLY_DATA_HEADER="Sec-WebSocket-Protocol"
@@ -1277,7 +1287,7 @@ _service_action_menu() {
         echo ""
         local _max_key=2
         [ "$_has_cf" = "true" ] && _max_key=3
-        read -p "  请输入选项 [0-${_max_key}]: " choice
+        if ! read -p "  请输入选项 [0-${_max_key}]: " choice; then return; fi
         case $choice in
             1) _manage_service_action_target "$action" "$zh" "direct" ;;
             2) if [ "$_has_cf" = "true" ]; then
@@ -1381,6 +1391,77 @@ _atomic_modify_yaml_locked() {
         rm -f "$tmp"
         return 1
     fi
+}
+
+# 新入站校验: jq 生成失败/凭据生成失败时 inbound_json 为空或 uuid/密码/psk/WS路径为空,
+# 必须在写 config/YAML/元数据之前中止, 不能退化成 .inbounds += [] 静默报成功。
+_validate_new_inbound_json() {
+    local json="$1"
+    [ -n "$json" ] || return 1
+    printf '%s' "$json" | jq -e '
+        (if type == "array" then . else [.] end) as $inbounds
+        | ($inbounds | length) > 0
+          and all($inbounds[];
+            type == "object"
+            and ((.tag // "") | length > 0)
+            and (if has("password") then ((.password // "") | length > 0) else true end)
+            and (if has("psk") then ((.psk // "") | length > 0) else true end)
+            and (if (.users | type) == "array" then
+                   ((.users | length) > 0 and all(.users[];
+                     (if has("uuid") then ((.uuid // "") | length > 0) else true end)
+                     and (if has("password") then ((.password // "") | length > 0) else true end)
+                     and (if has("username") then ((.username // "") | length > 0) else true end)))
+                 else true end)
+            and (if (.transport.path // null) != null then ((.transport.path | length) > 1) else true end)
+            and (if (.transport.service_name // null) != null then
+                   ((.transport.service_name | length) > 0 and .transport.service_name != "grpc-")
+                 else true end)
+            and (if (.tls.reality.enabled // false) then
+                   (((.tls.reality.private_key // "") | length > 0)
+                    and (((.tls.reality.short_id[0] // "") | length) > 0))
+                 else true end)
+          )
+    ' >/dev/null 2>&1
+}
+
+# 入站合并: 同 tag 时新条目覆盖旧条目 (旧 unique_by(.tag) 保留旧凭据、链接却是新值)。
+# 入参为单个入站对象或入站数组 (ShadowTLS/HY2 跳跃); 校验不过直接报错不写任何文件。
+_merge_new_inbounds() {
+    local json="$1"
+    if ! _validate_new_inbound_json "$json"; then
+        _error "新入站生成失败或凭据为空 (UUID/密码/WS路径等)，已中止，未写入配置/YAML/元数据。"
+        return 1
+    fi
+    _atomic_modify_json "$CONFIG_FILE" '
+        ($new | if type == "array" then . else [.] end) as $new_inbounds
+        | ($new_inbounds | map(.tag)) as $new_tags
+        | .inbounds = ([.inbounds[]? | select((.tag as $t | $new_tags | index($t)) == null)] + $new_inbounds)
+    ' --argjson new "$json"
+}
+
+# 精确替换名称/tag 中的端口 token: 只换被非数字包围的旧端口 (443 不误改 4433)。
+_replace_port_token() {
+    local text="$1" old="$2" new="$3"
+    if [ "$old" = "$new" ]; then printf '%s' "$text"; return 0; fi
+    printf '%s' "$text" \
+        | sed -E "s/(^|[^0-9])${old}([^0-9]|$)/\\1${new}\\2/g" \
+        | sed -E "s/(^|[^0-9])${old}([^0-9]|$)/\\1${new}\\2/g"
+}
+
+# 从旧分享链接里取客户端(暴露)端口, 供无 clientPort 元数据的存量 NAT 节点恢复。
+_legacy_link_port() {
+    local link="$1" authority port
+    [ -n "$link" ] || return 1
+    authority="${link#*://}"
+    authority="${authority%%[/?#]*}"
+    authority="${authority##*@}"
+    if [[ "$authority" == \[*\]:* ]]; then
+        port="${authority##*]:}"
+    else
+        case "$authority" in *:*) port="${authority##*:}" ;; *) return 1 ;; esac
+    fi
+    [[ "$port" =~ ^[0-9]+$ ]] || return 1
+    printf '%s' "$port"
 }
 
 _ensure_relay_config_locked() {
@@ -2255,7 +2336,7 @@ _install_sing_box() {
         return 1
     fi
 
-    local temp_dir extracted_bin expected actual staged_bin digest_file extracted_version
+    local temp_dir extracted_bin expected actual staged_bin extracted_version
     mkdir -p /var/tmp || { _error "创建安装临时目录失败。"; return 1; }
     # 上一次安装若被 OOM/SIGKILL 终止，退出清理不会执行。只清理本脚本
     # 使用的精确目录，避免残留的 90MB 二进制继续挤占容器内存配额。
@@ -2271,36 +2352,34 @@ _install_sing_box() {
     done
     temp_dir=$(mktemp -d /var/tmp/.singbox-install.XXXXXX) || { _error "创建临时目录失败。"; return 1; }
     printf '%s\n' "$$" > "${temp_dir}/.active"
-    digest_file="${temp_dir}/.archive.sha256"
 
-    _info "正在下载并校验 sing-box 安装包..."
-    if command -v sha256sum &>/dev/null; then
-        wget -qO- "$download_url" | tee >(sha256sum > "$digest_file") | tar -xzf - -C "$temp_dir"
-    else
-        wget -qO- "$download_url" | tee >(openssl dgst -sha256 > "$digest_file") | tar -xzf - -C "$temp_dir"
-    fi
-    local -a stream_status=("${PIPESTATUS[@]}")
-    if [ "${stream_status[0]:-1}" -ne 0 ] || [ "${stream_status[2]:-1}" -ne 0 ]; then
+    # 先落盘、校验 SHA-256 通过后才解压: 边下载边解压会在校验前就把
+    # 未验证的 tar 内容写到磁盘 (路径穿越/符号链接窗口)。
+    local archive_file="${temp_dir}/${expected_asset_name}"
+    _info "正在下载 sing-box 安装包..."
+    if ! wget -qO "$archive_file" "$download_url"; then
         _error "sing-box 安装包下载失败。"
         rm -rf "$temp_dir"
         return 1
     fi
-    local digest_wait=0
-    while [ ! -s "$digest_file" ] && [ "$digest_wait" -lt 50 ]; do
-        sleep 0.1
-        digest_wait=$((digest_wait + 1))
-    done
     expected="${asset_digest#sha256:}"
     if command -v sha256sum &>/dev/null; then
-        actual=$(awk '{print $1}' "$digest_file" 2>/dev/null)
+        actual=$(sha256sum "$archive_file" 2>/dev/null | awk '{print $1}')
     else
-        actual=$(awk '{print $NF}' "$digest_file" 2>/dev/null)
+        actual=$(openssl dgst -sha256 "$archive_file" 2>/dev/null | awk '{print $NF}')
     fi
     if [ -z "$expected" ] || [ -z "$actual" ] || [ "${expected,,}" != "${actual,,}" ]; then
-        _error "sing-box 安装包 SHA-256 校验失败，已拒绝替换核心。"
+        _error "sing-box 安装包 SHA-256 校验失败，已拒绝解压和替换核心。"
         rm -rf "$temp_dir"
         return 1
     fi
+    _info "sing-box 安装包 SHA-256 校验通过，正在解压..."
+    if ! tar -xzf "$archive_file" -C "$temp_dir"; then
+        _error "sing-box 安装包解压失败。"
+        rm -rf "$temp_dir"
+        return 1
+    fi
+    rm -f -- "$archive_file"
 
     extracted_bin=$(find "$temp_dir" -name sing-box -type f 2>/dev/null | head -n 1)
     if [ -z "$extracted_bin" ]; then
@@ -2704,13 +2783,14 @@ _stop_argo_tunnel() {
 _stop_all_argo_tunnels() {
     _info "正在停止所有 Argo 隧道..."
     local stopped_any=false
+    local stop_failed=0
     local pid_file filename port
 
     # 优先按元数据停止，可兼容尚未迁移的旧 /tmp PID。
     if [ -s "$ARGO_METADATA_FILE" ]; then
         while IFS= read -r port; do
             [[ "$port" =~ ^[0-9]+$ ]] || continue
-            _stop_argo_tunnel "$port"
+            _stop_argo_tunnel "$port" || stop_failed=1
             stopped_any=true
         done < <(jq -r '.[].local_port // empty' "$ARGO_METADATA_FILE" 2>/dev/null)
     fi
@@ -2721,7 +2801,7 @@ _stop_all_argo_tunnels() {
         port=${filename#argo-}
         port=${port%.pid}
         [[ "$port" =~ ^[0-9]+$ ]] || continue
-        _stop_argo_tunnel "$port"
+        _stop_argo_tunnel "$port" || stop_failed=1
         stopped_any=true
     done
     for pid_file in /tmp/singbox_argo_*.pid; do
@@ -2730,12 +2810,13 @@ _stop_all_argo_tunnels() {
         port=${filename#singbox_argo_}
         port=${port%.pid}
         [[ "$port" =~ ^[0-9]+$ ]] || { rm -f -- "$pid_file"; continue; }
-        _stop_argo_tunnel "$port"
+        _stop_argo_tunnel "$port" || stop_failed=1
         stopped_any=true
     done
     if [ "$stopped_any" = false ]; then
         _warn "未找到本脚本记录的 Argo PID 文件，未执行全局 cloudflared 清理。"
     fi
+    return "$stop_failed"
 }
 
 # ============================================================
@@ -2925,7 +3006,7 @@ _add_argo_node() {
             }')
     fi
 
-    _atomic_modify_json "$CONFIG_FILE" ".inbounds += [$inbound_json]" || return 1
+    _merge_new_inbounds "$inbound_json" || return 1
 
     # === [公共] 重启 + 启动隧道 ===
     _manage_service "restart"
@@ -2933,7 +3014,7 @@ _add_argo_node() {
 
     if [ "$argo_type" == "fixed" ]; then
         if ! _start_argo_tunnel "$port" "${protocol}-ws" "$token"; then
-             _atomic_modify_json "$CONFIG_FILE" "del(.inbounds[] | select(.tag == \"$tag\"))"
+             _atomic_modify_json "$CONFIG_FILE" 'del(.inbounds[] | select(.tag == $tag))' --arg tag "$tag"
              _manage_service "restart"
              return 1
         fi
@@ -2941,7 +3022,7 @@ _add_argo_node() {
         local real_domain=$(_start_argo_tunnel "$port" "${protocol}-ws")
         if [ -z "$real_domain" ] || [ "$real_domain" == "" ]; then
             _error "隧道启动失败，正在回滚配置..."
-            _atomic_modify_json "$CONFIG_FILE" "del(.inbounds[] | select(.tag == \"$tag\"))"
+            _atomic_modify_json "$CONFIG_FILE" 'del(.inbounds[] | select(.tag == $tag))' --arg tag "$tag"
             _manage_service "restart"
             return 1
         fi
@@ -2973,7 +3054,7 @@ _add_argo_node() {
     if [ ! -f "$ARGO_METADATA_FILE" ]; then
         echo '{}' > "$ARGO_METADATA_FILE"
     fi
-    _atomic_modify_json "$ARGO_METADATA_FILE" ". + $argo_meta"
+    _atomic_modify_json "$ARGO_METADATA_FILE" '. + $meta' --argjson meta "$argo_meta" || return 1
 
     # === [协议特定] Clash 配置 + 分享链接 ===
     local proxy_json=""
@@ -3199,34 +3280,39 @@ _delete_argo_node() {
         
         if [ "$choice" -eq 0 ]; then return; fi
         
-        idx=$((choice - 1))
+        idx=$((10#$choice - 1))
     fi
     local selected_key="${keys[$idx]}"
     local selected_name="${names[$idx]}"
     local selected_port="${ports[$idx]}"
     
     _info "正在删除节点: ${selected_name} (端口: ${selected_port})..."
+    local delete_failed=0
     
     # 1. 停止该节点的隧道进程
-    _stop_argo_tunnel "$selected_port"
+    _stop_argo_tunnel "$selected_port" || { _error "停止 Argo 隧道进程失败。"; delete_failed=1; }
     
     # 2. 从 sing-box 配置文件中移除 inbound
-    _atomic_modify_json "$CONFIG_FILE" "del(.inbounds[] | select(.tag == \"$selected_key\"))"
+    _atomic_modify_json "$CONFIG_FILE" 'del(.inbounds[] | select(.tag == $tag))' --arg tag "$selected_key" || { _error "从主配置移除 Argo 入站失败。"; delete_failed=1; }
     
     # 3. 删除 Argo 元数据
-    _atomic_modify_json "$ARGO_METADATA_FILE" 'del(.[$tag])' --arg tag "$selected_key"
+    _atomic_modify_json "$ARGO_METADATA_FILE" 'del(.[$tag])' --arg tag "$selected_key" || { _error "删除 Argo 元数据失败。"; delete_failed=1; }
     
     # 4. 删除 Clash 配置
-    _remove_node_from_yaml "$selected_name"
+    _remove_node_from_yaml "$selected_name" || { _error "删除 Clash YAML 条目失败。"; delete_failed=1; }
     
     # 5. 检查是否还有节点，如果没有则禁用守护进程
-    if [ "$(jq 'length' "$ARGO_METADATA_FILE" 2>/dev/null)" -eq 0 ]; then
-        _disable_argo_watchdog
+    if [ "$(jq 'length' "$ARGO_METADATA_FILE" 2>/dev/null || echo 1)" -eq 0 ]; then
+        _disable_argo_watchdog || delete_failed=1
     fi
 
     # 6. 重启 sing-box
-    _manage_service "restart"
+    _manage_service "restart" || { _error "删除后重启 sing-box 失败。"; delete_failed=1; }
     
+    if [ "$delete_failed" -ne 0 ]; then
+        _error "节点 ${selected_name} 删除未完全成功，请检查上方报错与残留。"
+        return 1
+    fi
     _success "节点 ${selected_name} 已删除！"
 }
 
@@ -3262,7 +3348,7 @@ _stop_argo_menu() {
     fi
     if [ "$choice" -eq 0 ]; then return; fi
     
-    local idx=$((choice - 1))
+    local idx=$((10#$choice - 1))
     local selected_port="${ports[$idx]}"
     
     _stop_argo_tunnel "$selected_port"
@@ -3305,7 +3391,7 @@ _restart_argo_tunnel_menu() {
         # 生成所有索引
         for ((j=0; j<${#keys[@]}; j++)); do selected_indices+=("$j"); done
     elif [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -gt 0 ] && [ "$choice" -le "${#keys[@]}" ]; then
-        selected_indices+=($((choice - 1)))
+        selected_indices+=($((10#$choice - 1)))
     else
         if [ "$choice" -ne 0 ]; then _error "无效输入"; fi
         return
@@ -3570,6 +3656,11 @@ _disable_argo_watchdog() {
     if crontab -l 2>/dev/null | grep -Fq "$job"; then
         _info "正在移除后台守护进程..."
         crontab -l 2>/dev/null | grep -Fv "$job" | crontab -
+        local -a _cron_status=("${PIPESTATUS[@]}")
+        if [ "${_cron_status[2]:-1}" -ne 0 ]; then
+            _error "移除守护进程 crontab 失败。"
+            return 1
+        fi
         _success "守护进程已移除。"
     fi
 }
@@ -3596,9 +3687,10 @@ _uninstall_argo() {
     fi
     
     _info "正在卸载 Argo 服务..."
+    local uninstall_failed=0
     
     # 1. 停止所有隧道进程
-    _stop_all_argo_tunnels
+    _stop_all_argo_tunnels || { _error "停止 Argo 隧道进程有失败。"; uninstall_failed=1; }
     
     # 2. 删除 sing-box 中的 Argo inbound 配置
     if [ -f "$ARGO_METADATA_FILE" ]; then
@@ -3610,18 +3702,18 @@ _uninstall_argo() {
              if [ -n "$tag" ]; then
                 _info "正在删除 Argo 隧道: $tag ..."
                 node_name=$(jq -r --arg tag "$tag" '.[$tag].name // empty' "$ARGO_METADATA_FILE" 2>/dev/null)
-                _atomic_modify_json "$ARGO_METADATA_FILE" 'del(.[$tag])' --arg tag "$tag" 2>/dev/null
-                _atomic_modify_json "$CONFIG_FILE" 'del(.inbounds[] | select(.tag == $tag))' --arg tag "$tag"
+                _atomic_modify_json "$ARGO_METADATA_FILE" 'del(.[$tag])' --arg tag "$tag" 2>/dev/null || { _error "删除 Argo 元数据失败: $tag"; uninstall_failed=1; }
+                _atomic_modify_json "$CONFIG_FILE" 'del(.inbounds[] | select(.tag == $tag))' --arg tag "$tag" || { _error "从主配置移除 Argo 入站失败: $tag"; uninstall_failed=1; }
                 
                 if [ -n "$node_name" ] && [ "$node_name" != "null" ]; then
-                    _remove_node_from_yaml "$node_name"
+                    _remove_node_from_yaml "$node_name" || { _error "删除 Clash YAML 条目失败: $node_name"; uninstall_failed=1; }
                 fi
              fi
         done
     fi
     
     # 3. 移除守护进程
-    _disable_argo_watchdog
+    _disable_argo_watchdog || uninstall_failed=1
 
     # 4. 删除 cloudflared 和相关文件及服务
     _info "正在清理 cloudflared 文件及服务..."
@@ -3631,17 +3723,21 @@ _uninstall_argo() {
         systemctl disable cloudflared >/dev/null 2>&1
     fi
     
-    _stop_all_argo_tunnels 2>/dev/null
+    _stop_all_argo_tunnels 2>/dev/null || uninstall_failed=1
     
     # 删除所有 PID/LOG 文件；旧 /tmp PID 已由 _stop_all_argo_tunnels 校验后处理。
-    rm -f "$RUNTIME_DIR"/argo-*.pid /var/log/singbox_argo_*.log
-    rm -f /tmp/singbox_argo_*.pid /tmp/singbox_argo_*.log
-    rm -f "${CLOUDFLARED_BIN}" "${ARGO_METADATA_FILE}"
-    rm -rf "/etc/cloudflared"
+    rm -f "$RUNTIME_DIR"/argo-*.pid /var/log/singbox_argo_*.log || uninstall_failed=1
+    rm -f /tmp/singbox_argo_*.pid /tmp/singbox_argo_*.log || uninstall_failed=1
+    rm -f "${CLOUDFLARED_BIN}" "${ARGO_METADATA_FILE}" || uninstall_failed=1
+    rm -rf "/etc/cloudflared" || uninstall_failed=1
     
     # 4. 重启 sing-box
-    _manage_service "restart"
+    _manage_service "restart" || { _error "卸载后重启 sing-box 失败。"; uninstall_failed=1; }
     
+    if [ "$uninstall_failed" -ne 0 ]; then
+        _error "Argo 卸载未完全成功，请检查上方报错与残留。"
+        return 1
+    fi
     _success "Argo 服务已完全卸载！"
     _success "已释放 cloudflared 占用的空间。"
 }
@@ -3668,6 +3764,8 @@ _view_argo_logs() {
     echo "  0) 返回上级菜单"
     read -p "请输入选项: " log_choice
     [[ "$log_choice" == "0" || -z "$log_choice" ]] && return
+    [[ "$log_choice" =~ ^[0-9]+$ ]] || { _error "无效选项"; return; }
+    log_choice=$((10#$log_choice))
 
     local selected_tag=${tag_list[$log_choice]}
     if [ -n "$selected_tag" ]; then
@@ -3790,7 +3888,7 @@ _argo_menu() {
         echo -e "    ${YELLOW}[0]${NC} 返回主菜单"
         echo ""
         
-        read -p "  请输入选项 [0-7]: " choice
+        if ! read -p "  请输入选项 [0-7]: " choice; then return; fi
 
         case $choice in
             # 各分支输出后统一停留 (_pause_back), 防菜单循环 clear 瞬擦结果
@@ -5096,9 +5194,9 @@ _cert_managed_select() {
         _error "编号超出范围。"
         return 1
     fi
-    _CERT_SEL_DOMAIN="${domains[$((sel - 1))]}"
-    _CERT_SEL_CERT="${certs[$((sel - 1))]}"
-    _CERT_SEL_KEY="${keys[$((sel - 1))]}"
+    _CERT_SEL_DOMAIN="${domains[$((10#$sel - 1))]}"
+    _CERT_SEL_CERT="${certs[$((10#$sel - 1))]}"
+    _CERT_SEL_KEY="${keys[$((10#$sel - 1))]}"
     return 0
 }
 
@@ -5266,9 +5364,9 @@ _cert_delete() {
         _error "编号超出范围。"
         return 1
     fi
-    domain="${domains[$((sel - 1))]}"
-    cert="${certs[$((sel - 1))]}"
-    key="${keys[$((sel - 1))]}"
+    domain="${domains[$((10#$sel - 1))]}"
+    cert="${certs[$((10#$sel - 1))]}"
+    key="${keys[$((10#$sel - 1))]}"
     if grep -Fq "$cert" "$CONFIG_FILE" "$RELAY_CONFIG_FILE" 2>/dev/null; then
         _error "证书 ${domain} 仍被节点引用；请先删除或修改使用它的节点。"
         return 1
@@ -5433,7 +5531,7 @@ _cert_menu() {
         echo -e "    ${YELLOW}[0]${NC} 返回"
         echo ""
         local choice=""
-        read -r -p "  请输入选项 [0-4]: " choice
+        if ! read -r -p "  请输入选项 [0-4]: " choice; then return; fi
         case $choice in
             1) _cert_apply; _pause_back ;;
             2) _cert_renew_all; _pause_back ;;
@@ -5631,9 +5729,10 @@ _show_node_link() {
                         name:$name,
                         owner:"singbox-main",
                         variant:$variant,
-                        clientServer:$server
+                        clientServer:$server,
+                        clientPort:(if ($client_port | test("^[0-9]+$")) then ($client_port | tonumber) else null end)
                     } | if has("yaml") then . else .yaml = true end)}
-                ' --arg tag "$tag" --arg url "$url" --arg name "$name" --arg variant "$type" --arg server "$metadata_ip" || return 1
+                ' --arg tag "$tag" --arg url "$url" --arg name "$name" --arg variant "$type" --arg server "$metadata_ip" --arg client_port "$port" || return 1
             fi
         fi
     fi
@@ -5645,9 +5744,10 @@ _show_node_link() {
                 name:$name,
                 owner:"singbox-main",
                 variant:$variant,
-                clientServer:$server
+                clientServer:$server,
+                clientPort:(if ($client_port | test("^[0-9]+$")) then ($client_port | tonumber) else null end)
             } | if has("yaml") then . else .yaml = true end)}
-        ' --arg tag "$tag" --arg name "$name" --arg variant "$type" --arg server "$metadata_ip" || return 1
+        ' --arg tag "$tag" --arg name "$name" --arg variant "$type" --arg server "$metadata_ip" --arg client_port "$port" || return 1
     fi
     return 0
 }
@@ -5729,7 +5829,10 @@ _add_vless_ws_tls() {
         camouflage_domain=${camouflage_domain:-$DEFAULT_SNI}
 
         while true; do
-            read -p "填端口 (内部:暴露, 单填=内外一致, 回车=随机 30000-50000): " _port_raw
+            if ! read -p "填端口 (内部:暴露, 单填=内外一致, 回车=随机 30000-50000): " _port_raw; then
+                _error "输入已结束 (EOF)，已取消创建。"
+                return 1
+            fi
             if [ -z "$(printf "%s" "$_port_raw" | tr -d "[:space:]")" ]; then
                 port=$(_sx_pick_free_port) || { _error "随机分配失败 (200 次均被占用), 请手动指定端口。"; continue; }
                 link_port="$port"
@@ -5817,7 +5920,7 @@ _add_vless_ws_tls() {
                 "path": $wsp
             }
         }')
-    _atomic_modify_json "$CONFIG_FILE" ".inbounds += [$inbound_json] | .inbounds |= unique_by(.tag)" || return 1
+    _merge_new_inbounds "$inbound_json" || return 1
 
     # Proxy (客户端) 配置
     local proxy_json=$(jq -n \
@@ -5891,7 +5994,10 @@ _add_vless_grpc_tls() {
         camouflage_domain=${camouflage_domain:-$DEFAULT_SNI}
 
         while true; do
-            read -p "填端口 (内部:暴露, 单填=内外一致, 回车=随机 30000-50000): " _port_raw
+            if ! read -p "填端口 (内部:暴露, 单填=内外一致, 回车=随机 30000-50000): " _port_raw; then
+                _error "输入已结束 (EOF)，已取消创建。"
+                return 1
+            fi
             if [ -z "$(printf "%s" "$_port_raw" | tr -d "[:space:]")" ]; then
                 port=$(_sx_pick_free_port) || { _error "随机分配失败 (200 次均被占用), 请手动指定端口。"; continue; }
                 link_port="$port"
@@ -6011,7 +6117,7 @@ _add_vless_grpc_tls() {
                 "service_name": $svc
             }
         }')
-    _atomic_modify_json "$CONFIG_FILE" ".inbounds += [$inbound_json] | .inbounds |= unique_by(.tag)" || return 1
+    _merge_new_inbounds "$inbound_json" || return 1
 
     local proxy_json=$(jq -n \
             --arg n "$name" \
@@ -6079,7 +6185,10 @@ _add_trojan_ws_tls() {
         camouflage_domain=${camouflage_domain:-$DEFAULT_SNI}
 
         while true; do
-            read -p "填端口 (内部:暴露, 单填=内外一致, 回车=随机 30000-50000): " _port_raw
+            if ! read -p "填端口 (内部:暴露, 单填=内外一致, 回车=随机 30000-50000): " _port_raw; then
+                _error "输入已结束 (EOF)，已取消创建。"
+                return 1
+            fi
             if [ -z "$(printf "%s" "$_port_raw" | tr -d "[:space:]")" ]; then
                 port=$(_sx_pick_free_port) || { _error "随机分配失败 (200 次均被占用), 请手动指定端口。"; continue; }
                 link_port="$port"
@@ -6180,7 +6289,7 @@ _add_trojan_ws_tls() {
                 "path": $wsp
             }
         }')
-    _atomic_modify_json "$CONFIG_FILE" ".inbounds += [$inbound_json] | .inbounds |= unique_by(.tag)" || return 1
+    _merge_new_inbounds "$inbound_json" || return 1
 
     # Proxy (客户端) 配置
     local proxy_json=$(jq -n \
@@ -6273,7 +6382,7 @@ _create_anytls_tls_node() {
             }
         }')
     
-    _atomic_modify_json "$CONFIG_FILE" ".inbounds += [$inbound_json] | .inbounds |= unique_by(.tag)" || return 1
+    _merge_new_inbounds "$inbound_json" || return 1
     
     # --- 生成 Clash YAML 配置 ---
     # 根据用户提供的格式：包含 client-fingerprint, udp, alpn
@@ -6305,7 +6414,7 @@ _create_anytls_tls_node() {
     # --- 保存元数据 ---
     local meta_json
     meta_json=$(jq -n --arg n "$name" --arg sn "$server_name" '{name:$n, server_name:$sn, yaml:true}')
-    _atomic_modify_json "$METADATA_FILE" ". + {\"$tag\": $meta_json}" || return 1
+    _atomic_modify_json "$METADATA_FILE" '. + {($tag): $meta}' --arg tag "$tag" --argjson meta "$meta_json" || return 1
     
     # _show_node_link 负责输出并保存最终分享链接。
     _success "AnyTLS 节点 [${name}] 添加成功!"
@@ -6327,6 +6436,10 @@ _create_anyreality_node() {
     public_key=$(echo "$keypair" | awk '/PublicKey/ {print $2}')
     short_id=$(${SINGBOX_BIN} generate rand --hex 8)
 
+    if [ -z "$password" ] || [ -z "$private_key" ] || [ -z "$public_key" ] || [ -z "$short_id" ]; then
+        _error "Any-Reality 凭据生成失败 (密码/密钥对/Short ID 为空)，已中止。"
+        return 1
+    fi
     local inbound_json=$(jq -n \
         --arg t "$tag" \
         --arg p "$port" \
@@ -6356,7 +6469,7 @@ _create_anyreality_node() {
             }
         }')
 
-    _atomic_modify_json "$CONFIG_FILE" ".inbounds += [$inbound_json] | .inbounds |= unique_by(.tag)" || return 1
+    _merge_new_inbounds "$inbound_json" || return 1
 
     local link_ip="$node_ip"
     [[ "$node_ip" == *":"* ]] && link_ip="[$node_ip]"
@@ -6371,7 +6484,7 @@ _create_anyreality_node() {
         --arg link "$share_link" \
         --arg n "$name" \
         '{type:$type, name:$n, server_name:$sn, publicKey:$pub, shortId:$sid, share_link:$link, yaml:false}')
-    _atomic_modify_json "$METADATA_FILE" ". + {\"$tag\": $meta_json}" || return 1
+    _atomic_modify_json "$METADATA_FILE" '. + {($tag): $meta}' --arg tag "$tag" --argjson meta "$meta_json" || return 1
 
     _success "Any-Reality 节点 [${name}] 添加成功!"
     _warning "Any-Reality 为 AnyTLS + Reality，Mihomo/Clash 不支持，已跳过写入 clash.yaml。"
@@ -6410,7 +6523,10 @@ _add_anytls() {
         node_ip=${custom_ip:-$server_ip}
         while true; do
             link_port=""
-            read -p "填端口 (内部:暴露, 单填=内外一致, 回车=随机 30000-50000): " _port_raw
+            if ! read -p "填端口 (内部:暴露, 单填=内外一致, 回车=随机 30000-50000): " _port_raw; then
+                _error "输入已结束 (EOF)，已取消创建。"
+                return 1
+            fi
             if [ -z "$(printf "%s" "$_port_raw" | tr -d "[:space:]")" ]; then
                 port=$(_sx_pick_free_port) || { _error "随机分配失败 (200 次均被占用), 请手动指定端口。"; continue; }
                 link_port="$port"
@@ -6494,7 +6610,10 @@ _add_vless_reality() {
         read -p "请输入伪装域名 (默认: ${DEFAULT_SNI}): " camouflage_domain
         server_name=${camouflage_domain:-"$DEFAULT_SNI"}
         while true; do
-            read -p "填端口 (内部:暴露, 单填=内外一致, 回车=随机 30000-50000): " _port_raw
+            if ! read -p "填端口 (内部:暴露, 单填=内外一致, 回车=随机 30000-50000): " _port_raw; then
+                _error "输入已结束 (EOF)，已取消创建。"
+                return 1
+            fi
             if [ -z "$(printf "%s" "$_port_raw" | tr -d "[:space:]")" ]; then
                 port=$(_sx_pick_free_port) || { _error "随机分配失败 (200 次均被占用), 请手动指定端口。"; continue; }
                 link_port="$port"
@@ -6520,18 +6639,22 @@ _add_vless_reality() {
     local private_key=$(echo "$keypair" | awk '/PrivateKey/ {print $2}')
     local public_key=$(echo "$keypair" | awk '/PublicKey/ {print $2}')
     local short_id=$(${SINGBOX_BIN} generate rand --hex 8)
+    if [ -z "$uuid" ] || [ -z "$private_key" ] || [ -z "$public_key" ] || [ -z "$short_id" ]; then
+        _error "Reality 凭据生成失败 (UUID/密钥对/Short ID 为空)，已中止。"
+        return 1
+    fi
     local tag="vless-in-${port}"
     # 三合一/批量: 链接(暴露)端口可与内部监听端口分离 (NAT 场景)
     local client_port="${link_port:-$port}"
-    [ -n "$BATCH_LINK_PORT" ] && client_port="$BATCH_LINK_PORT"
+    [ "$BATCH_MODE" = "true" ] && [ -n "$BATCH_LINK_PORT" ] && client_port="$BATCH_LINK_PORT"
     # IPv6处理：YAML用原始IP，链接用带[]的IP
     local yaml_ip="$node_ip"
     local link_ip="$node_ip"; [[ "$node_ip" == *":"* ]] && link_ip="[$node_ip]"
     
     local inbound_json=$(jq -n --arg t "$tag" --arg p "$port" --arg u "$uuid" --arg sn "$server_name" --arg pk "$private_key" --arg sid "$short_id" \
         '{"type":"vless","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"uuid":$u,"flow":"xtls-rprx-vision"}],"tls":{"enabled":true,"server_name":$sn,"reality":{"enabled":true,"handshake":{"server":$sn,"server_port":443},"private_key":$pk,"short_id":[$sid]}}}')
-    _atomic_modify_json "$CONFIG_FILE" ".inbounds += [$inbound_json] | .inbounds |= unique_by(.tag)" || return 1
-    _atomic_modify_json "$METADATA_FILE" ". + {\"$tag\": {\"publicKey\": \"$public_key\", \"shortId\": \"$short_id\"}}" || return 1
+    _merge_new_inbounds "$inbound_json" || return 1
+    _atomic_modify_json "$METADATA_FILE" '. + {($tag): {publicKey: $public, shortId: $sid}}' --arg tag "$tag" --arg public "$public_key" --arg sid "$short_id" || return 1
     
     local proxy_json=$(jq -n --arg n "$name" --arg s "$yaml_ip" --arg p "$client_port" --arg u "$uuid" --arg sn "$server_name" --arg pbk "$public_key" --arg sid "$short_id" \
         '{"name":$n,"type":"vless","server":$s,"port":($p|tonumber),"uuid":$u,"tls":true,"network":"tcp","flow":"xtls-rprx-vision","servername":$sn,"client-fingerprint":"chrome","reality-opts":{"public-key":$pbk,"short-id":$sid}}')
@@ -6554,7 +6677,10 @@ _add_vless_tcp() {
         read -p "请输入服务器IP地址 (默认: ${server_ip}): " custom_ip
         node_ip=${custom_ip:-$server_ip}
         while true; do
-            read -p "请输入监听端口: " port
+            if ! read -p "请输入监听端口: " port; then
+                _error "输入已结束 (EOF)，已取消创建。"
+                return 1
+            fi
             [[ -z "$port" ]] && _error "端口不能为空" && continue
             _check_port_conflict "$port" "tcp" && continue
             break
@@ -6578,7 +6704,7 @@ _add_vless_tcp() {
     
     local inbound_json=$(jq -n --arg t "$tag" --arg p "$port" --arg u "$uuid" \
         '{"type":"vless","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"uuid":$u,"flow":""}],"tls":{"enabled":false}}')
-    _atomic_modify_json "$CONFIG_FILE" ".inbounds += [$inbound_json] | .inbounds |= unique_by(.tag)" || return 1
+    _merge_new_inbounds "$inbound_json" || return 1
     
     local proxy_json=$(jq -n --arg n "$name" --arg s "$yaml_ip" --arg p "$port" --arg u "$uuid" \
         '{"name":$n,"type":"vless","server":$s,"port":($p|tonumber),"uuid":$u,"tls":false,"network":"tcp"}')
@@ -6639,7 +6765,10 @@ _add_hysteria2() {
         read -p "请输入服务器IP地址 (默认: ${server_ip}): " custom_ip
         node_ip=${custom_ip:-$server_ip}
         while true; do
-            read -p "填端口 (内部:暴露, 单填=内外一致, 回车=随机 30000-50000): " _port_raw
+            if ! read -p "填端口 (内部:暴露, 单填=内外一致, 回车=随机 30000-50000): " _port_raw; then
+                _error "输入已结束 (EOF)，已取消创建。"
+                return 1
+            fi
             if [ -z "$(printf "%s" "$_port_raw" | tr -d "[:space:]")" ]; then
                 port=$(_sx_pick_free_port) || { _error "随机分配失败 (200 次均被占用), 请手动指定端口。"; continue; }
                 link_port="$port"
@@ -6652,7 +6781,7 @@ _add_hysteria2() {
                 port="${_pl%% *}"; link_port="${_pl#* }"
             fi
             [[ -z "$port" ]] && _error "端口不能为空" && continue
-            _check_port_conflict "$port" "tcp" && continue
+            _check_port_conflict "$port" "udp" && continue
             break
         done
         read -p "请输入伪装域名 (默认: ${DEFAULT_SNI}; 下一步选「已申请证书」会改用证书域名): " camouflage_domain
@@ -6726,11 +6855,11 @@ _add_hysteria2() {
     local down="${down_speed:-100}"
     # 三合一/批量: 链接(暴露)端口可与内部监听端口分离 (NAT 场景)
     local client_port="${link_port:-$port}"
-    [ -n "$BATCH_LINK_PORT" ] && client_port="$BATCH_LINK_PORT"
+    [ "$BATCH_MODE" = "true" ] && [ -n "$BATCH_LINK_PORT" ] && client_port="$BATCH_LINK_PORT"
 
     local inbound_json=$(jq -n --arg t "$tag" --arg p "$port" --arg pw "$password" --arg op "$obfs_password" --arg cert "$cert_path" --arg key "$key_path" \
         '{"type":"hysteria2","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"password":$pw}],"tls":{"enabled":true,"alpn":["h3"],"certificate_path":$cert,"key_path":$key}} | if $op != "" then .obfs={"type":"salamander","password":$op} else . end')
-    _atomic_modify_json "$CONFIG_FILE" ".inbounds += [$inbound_json] | .inbounds |= unique_by(.tag)" || return 1
+    _merge_new_inbounds "$inbound_json" || return 1
 
     # [!] 多端口监听模式逻辑：优先使用 nftables，失败则降级到 JSON Inbound (带数量保护)
     local port_hopping_mode=""
@@ -6758,7 +6887,7 @@ _add_hysteria2() {
                     batch_array=$(echo "$batch_array" | jq --arg t "$hop_tag" --arg p "$p" --arg pw "$password" --arg cert "$cert_path" --arg key "$key_path" --arg op "$obfs_password" \
                         '. += [{"type":"hysteria2","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"password":$pw}],"tls":{"enabled":true,"alpn":["h3"],"certificate_path":$cert,"key_path":$key}} | if $op != "" then .obfs={"type":"salamander","password":$op} else . end]')
                 done
-                _atomic_modify_json "$CONFIG_FILE" ".inbounds += $batch_array | .inbounds |= unique_by(.tag)" || return 1
+                _merge_new_inbounds "$batch_array" || return 1
                 local added_count=$(echo "$batch_array" | jq 'length')
                 port_hopping_mode="native"
                 _success "安全降级成功：已硬编码 ${added_count} 个原生辅助监听节点 (跳过 ${skipped} 个冲突端口)。"
@@ -6774,7 +6903,7 @@ _add_hysteria2() {
     # 保存元数据（包含端口跳跃信息）
     local meta_json=$(jq -n --arg up "$up" --arg down "$down" --arg op "$obfs_password" --arg hop "$port_hopping" --arg hop_mode "$port_hopping_mode" \
         '{ "up": $up, "down": $down } | if $op != "" then .obfsPassword = $op else . end | if $hop != "" then .portHopping = $hop else . end | if $hop_mode != "" then .portHoppingMode = $hop_mode else . end')
-    _atomic_modify_json "$METADATA_FILE" ". + {\"$tag\": $meta_json}" || return 1
+    _atomic_modify_json "$METADATA_FILE" '. + {($tag): $meta}' --arg tag "$tag" --argjson meta "$meta_json" || return 1
 
     # Clash 配置中的端口（如果有端口跳跃，使用范围格式）
     local clash_ports="$client_port"
@@ -6822,7 +6951,10 @@ _add_tuic() {
         node_ip=${custom_ip:-$server_ip}
         while true; do
             link_port=""
-            read -p "填端口 (内部:暴露, 单填=内外一致, 回车=随机 30000-50000): " _port_raw
+            if ! read -p "填端口 (内部:暴露, 单填=内外一致, 回车=随机 30000-50000): " _port_raw; then
+                _error "输入已结束 (EOF)，已取消创建。"
+                return 1
+            fi
             if [ -z "$(printf "%s" "$_port_raw" | tr -d "[:space:]")" ]; then
                 port=$(_sx_pick_free_port) || { _error "随机分配失败 (200 次均被占用), 请手动指定端口。"; continue; }
                 link_port="$port"
@@ -6843,6 +6975,7 @@ _add_tuic() {
     fi
 
     local client_port="${link_port:-$port}"
+    [ "$BATCH_MODE" = "true" ] && [ -n "$BATCH_LINK_PORT" ] && client_port="$BATCH_LINK_PORT"
     local tag="tuic-in-${port}"
     _node_cert_choose "$tag" "$server_name" || return 1
     local cert_path="$NODE_CERT_PATH"
@@ -6867,9 +7000,9 @@ _add_tuic() {
 
     local inbound_json=$(jq -n --arg t "$tag" --arg p "$port" --arg u "$uuid" --arg pw "$password" --arg cert "$cert_path" --arg key "$key_path" \
         '{"type":"tuic","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"uuid":$u,"password":$pw}],"congestion_control":"bbr","tls":{"enabled":true,"alpn":["h3"],"certificate_path":$cert,"key_path":$key}}')
-    _atomic_modify_json "$CONFIG_FILE" ".inbounds += [$inbound_json] | .inbounds |= unique_by(.tag)" || return 1
+    _merge_new_inbounds "$inbound_json" || return 1
     
-    local proxy_json=$(jq -n --arg n "$name" --arg s "$yaml_ip" --arg p "$port" --arg u "$uuid" --arg pw "$password" --arg sn "$server_name" --arg sv "$skip_verify" \
+    local proxy_json=$(jq -n --arg n "$name" --arg s "$yaml_ip" --arg p "$client_port" --arg u "$uuid" --arg pw "$password" --arg sn "$server_name" --arg sv "$skip_verify" \
         '{"name":$n,"type":"tuic","server":$s,"port":($p|tonumber),"uuid":$u,"password":$pw,"sni":$sn,"skip-cert-verify":($sv == "true"),"alpn":["h3"],"udp-relay-mode":"native","congestion-controller":"bbr"}')
     _add_node_to_yaml "$proxy_json" || { _rollback_main_node_creation "$tag"; return 1; }
     _success "TUICv5 节点 [${name}] 添加成功!"
@@ -6918,7 +7051,10 @@ _add_snell() {
         node_ip=${custom_ip:-$server_ip}
         while true; do
             link_port=""
-            read -p "填端口 (内部:暴露, 单填=内外一致, 回车=随机 30000-50000): " _port_raw
+            if ! read -p "填端口 (内部:暴露, 单填=内外一致, 回车=随机 30000-50000): " _port_raw; then
+                _error "输入已结束 (EOF)，已取消创建。"
+                return 1
+            fi
             if [ -z "$(printf "%s" "$_port_raw" | tr -d "[:space:]")" ]; then
                 port=$(_sx_pick_free_port) || { _error "随机分配失败 (200 次均被占用), 请手动指定端口。"; continue; }
                 link_port="$port"
@@ -6967,7 +7103,7 @@ _add_snell() {
             '{"name":$n,"type":"snell","server":$s,"port":($p|tonumber),"psk":$k,"version":5,"udp":true,"reuse":true}')
     fi
 
-    _atomic_modify_json "$CONFIG_FILE" ".inbounds += [$inbound_json] | .inbounds |= unique_by(.tag)" || return 1
+    _merge_new_inbounds "$inbound_json" || return 1
     _add_node_to_yaml "$proxy_json" || { _rollback_main_node_creation "$tag"; return 1; }
 
     _success "Snell v${ver} 节点 [${name}] 添加成功!"
@@ -7073,7 +7209,10 @@ _add_shadowsocks_menu() {
         node_ip=${custom_ip:-$server_ip}
         while true; do
             link_port=""
-            read -p "填端口 (内部:暴露, 单填=内外一致, 回车=随机 30000-50000): " _port_raw
+            if ! read -p "填端口 (内部:暴露, 单填=内外一致, 回车=随机 30000-50000): " _port_raw; then
+                _error "输入已结束 (EOF)，已取消创建。"
+                return 1
+            fi
             if [ -z "$(printf "%s" "$_port_raw" | tr -d "[:space:]")" ]; then
                 port=$(_sx_pick_free_port) || { _error "随机分配失败 (200 次均被占用), 请手动指定端口。"; continue; }
                 link_port="$port"
@@ -7086,7 +7225,7 @@ _add_shadowsocks_menu() {
                 port="${_pl%% *}"; link_port="${_pl#* }"
             fi
             [[ -z "$port" ]] && _error "端口不能为空" && continue
-            _check_port_conflict "$port" "tcp" && continue
+            _check_port_conflict "$port" "tcp+udp" && continue
             break
         done
     fi
@@ -7116,7 +7255,6 @@ _add_shadowsocks_menu() {
     # 根据是否启用 Multiplex 或 ShadowTLS 生成不同配置
     local inbound_json=""
     local shadowtls_inner_tag=""
-    local jq_modify_expr=".inbounds += [$inbound_json] | .inbounds |= unique_by(.tag)"
     
     if [ "$use_shadowtls" == "true" ]; then
         local ss_tag="${tag}-ss"
@@ -7147,7 +7285,6 @@ _add_shadowsocks_menu() {
                     "password": $pw
                 }
             ]')
-        jq_modify_expr=".inbounds += $inbound_json | .inbounds |= unique_by(.tag)"
     elif [ "$use_multiplex" == "true" ]; then
         # 带 Multiplex + Padding 的配置
         inbound_json=$(jq -n --arg t "$tag" --arg p "$port" --arg m "$method" --arg pw "$password" \
@@ -7163,7 +7300,6 @@ _add_shadowsocks_menu() {
                     "padding": true
                 }
             }')
-        jq_modify_expr=".inbounds += [$inbound_json] | .inbounds |= unique_by(.tag)"
     else
         # 标准配置
         inbound_json=$(jq -n --arg t "$tag" --arg p "$port" --arg m "$method" --arg pw "$password" \
@@ -7175,14 +7311,15 @@ _add_shadowsocks_menu() {
                 "method": $m,
                 "password": $pw
             }')
-        jq_modify_expr=".inbounds += [$inbound_json] | .inbounds |= unique_by(.tag)"
     fi
-    _atomic_modify_json "$CONFIG_FILE" "$jq_modify_expr" || return 1
+    _merge_new_inbounds "$inbound_json" || return 1
 
-    # YAML 配置也需要根据特定状态生成
+    # YAML 配置也需要根据特定状态生成; YAML/链接端口用暴露端口 (NAT 内部:暴露)
+    local client_port="${link_port:-$port}"
+    [ "$BATCH_MODE" = "true" ] && [ -n "$BATCH_LINK_PORT" ] && client_port="$BATCH_LINK_PORT"
     local proxy_json=""
     if [ "$use_shadowtls" == "true" ]; then
-        proxy_json=$(jq -n --arg n "$name" --arg s "$yaml_ip" --arg p "$port" --arg m "$method" --arg pw "$password" --arg spw "$shadowtls_password" --arg sni "$shadowtls_sni" \
+        proxy_json=$(jq -n --arg n "$name" --arg s "$yaml_ip" --arg p "$client_port" --arg m "$method" --arg pw "$password" --arg spw "$shadowtls_password" --arg sni "$shadowtls_sni" \
             '{
                 "name": $n,
                 "type": "ss",
@@ -7198,7 +7335,7 @@ _add_shadowsocks_menu() {
                 }
             }')
     elif [ "$use_multiplex" == "true" ]; then
-        proxy_json=$(jq -n --arg n "$name" --arg s "$yaml_ip" --arg p "$port" --arg m "$method" --arg pw "$password" \
+        proxy_json=$(jq -n --arg n "$name" --arg s "$yaml_ip" --arg p "$client_port" --arg m "$method" --arg pw "$password" \
             '{
                 "name": $n,
                 "type": "ss",
@@ -7212,7 +7349,7 @@ _add_shadowsocks_menu() {
                 }
             }')
     else
-        proxy_json=$(jq -n --arg n "$name" --arg s "$yaml_ip" --arg p "$port" --arg m "$method" --arg pw "$password" \
+        proxy_json=$(jq -n --arg n "$name" --arg s "$yaml_ip" --arg p "$client_port" --arg m "$method" --arg pw "$password" \
             '{
                 "name": $n,
                 "type": "ss",
@@ -7235,7 +7372,6 @@ _add_shadowsocks_menu() {
     if [ "$use_multiplex" == "true" ]; then
         _info "Multiplex + Padding 已启用，客户端需配置对应选项"
     fi
-    local client_port="${link_port:-$port}"
     if [ "$use_shadowtls" == "true" ]; then
         _show_node_link "shadowsocks-shadowtls" "$name" "$link_ip" "$client_port" "$tag" "$method" "$password" "$shadowtls_password" "$shadowtls_sni" || return 1
     else
@@ -7263,7 +7399,10 @@ _add_socks() {
         read -p "请输入服务器IP地址 (默认: ${server_ip}): " custom_ip
         node_ip=${custom_ip:-$server_ip}
         while true; do
-            read -p "请输入监听端口: " port
+            if ! read -p "请输入监听端口: " port; then
+                _error "输入已结束 (EOF)，已取消创建。"
+                return 1
+            fi
             [[ -z "$port" ]] && _error "端口不能为空" && continue
             _check_port_conflict "$port" "tcp" && continue
             break
@@ -7277,7 +7416,7 @@ _add_socks() {
 
     local inbound_json=$(jq -n --arg t "$tag" --arg p "$port" --arg u "$username" --arg pw "$password" \
         '{"type":"socks","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"username":$u,"password":$pw}]}')
-    _atomic_modify_json "$CONFIG_FILE" ".inbounds += [$inbound_json] | .inbounds |= unique_by(.tag)" || return 1
+    _merge_new_inbounds "$inbound_json" || return 1
 
     local proxy_json=$(jq -n --arg n "$name" --arg s "$display_ip" --arg p "$port" --arg u "$username" --arg pw "$password" \
         '{"name":$n,"type":"socks5","server":$s,"port":($p|tonumber),"username":$u,"password":$pw}')
@@ -7852,21 +7991,26 @@ _delete_node_dispatch() {
         ((i++))
     done
     echo ""
-    echo -e "  ${RED}99)${NC} 删除所有节点 (普通 + Argo + CF-A + 中转/WARP 一锅端)"
+    local count=${#labels[@]}
+    if [ "$count" -lt 99 ]; then
+        echo -e "  ${RED}D)${NC} 删除所有节点 (普通 + Argo + CF-A + 中转/WARP 一锅端) ${YELLOW}(或输入 99)${NC}"
+    else
+        echo -e "  ${RED}D)${NC} 删除所有节点 (普通 + Argo + CF-A + 中转/WARP 一锅端)"
+    fi
     echo ""
     local num confirm
     read -p "请输入要删除的节点编号 (输入 0 返回): " num
-    [[ "$num" =~ ^[0-9]+$ ]] || return
-    [ "$num" -eq 0 ] && return
-    if [ "$num" -eq 99 ]; then
+    if [[ "$num" =~ ^[Dd]$ ]] || { [ "$count" -lt 99 ] && [ "$num" = "99" ]; }; then
         read -p "$(echo -e ${RED}'确定删除【所有类型】的全部节点? 输入 yes 确认: '${NC})" confirm
         [ "$confirm" = "yes" ] || { _info "删除已取消。"; return; }
         _delete_all_nodes_all_kinds
         return
     fi
-    local count=${#labels[@]}
+    [[ "$num" =~ ^[0-9]+$ ]] || return
+    num=$((10#$num))
+    [ "$num" -eq 0 ] && return
     [ "$num" -le "$count" ] || { _error "编号超出范围。"; return; }
-    local index=$((num - 1))
+    local index=$((10#$num - 1))
     local kind="${kinds[$index]}"
     read -p "$(echo -e ${YELLOW}"确定要删除 ${labels[$index]} 吗? (y/N): "${NC})" confirm
     [[ "$confirm" =~ ^[Yy]$ ]] || { _info "删除已取消。"; return; }
@@ -7882,7 +8026,7 @@ _delete_node_dispatch() {
             [ -z "$tn_p4" ] && [ -f "${SCRIPT_DIR}/singbox-lite_tunnel.sh" ] && tn_p4="${SCRIPT_DIR}/singbox-lite_tunnel.sh"
             if [ -n "$tn_p4" ]; then
                 _info "调用 CF-B (Argo) 现成删除 (云端隧道/CNAME + 本地配置一并清理)..."
-                bash "$tn_p4" delete "${payloads[$index]}"
+                bash "$tn_p4" delete "${payloads[$index]}" || _error "Argo 节点删除失败，请检查上方报错与残留。"
             else
                 _delete_argo_node "${payloads[$index]}"
             fi ;;
@@ -7895,13 +8039,14 @@ _delete_node_dispatch() {
                 return
             fi
             _info "调用 CF-A 现成删除 (DNS / Origin Rules / Origin 证书 一并清理)..."
-            bash "$cf_script" delete ;;
+            bash "$cf_script" delete || _error "CF-A 节点删除失败，请检查上方报错与残留。" ;;
     esac
 }
 
 # SX: 全局大扫除 — 普通(sing-box 直连) + CF-B/Argo + CF-A 一锅端; 仅在 [99] 输入 yes 后调用
 _delete_all_nodes_all_kinds() {
     local tn_p4="" cf_script="" tag
+    local global_delete_failed=0
     [ -f "${SINGBOX_DIR}/singbox-lite_tunnel.sh" ] && tn_p4="${SINGBOX_DIR}/singbox-lite_tunnel.sh"
     [ -z "$tn_p4" ] && [ -f "${SCRIPT_DIR}/singbox-lite_tunnel.sh" ] && tn_p4="${SCRIPT_DIR}/singbox-lite_tunnel.sh"
     [ -f "${SINGBOX_DIR}/cf_lite.sh" ] && cf_script="${SINGBOX_DIR}/cf_lite.sh"
@@ -7914,22 +8059,22 @@ _delete_all_nodes_all_kinds() {
     [ -z "$_ar_script" ] && [ -f "${SCRIPT_DIR}/advanced_relay.sh" ] && _ar_script="${SCRIPT_DIR}/advanced_relay.sh"
     if [ -n "$_ar_script" ]; then
         _info "--- 全局联动: 清空中转层与 WARP (规则链/nft/证书/云端注销) ---"
-        bash "$_ar_script" full-purge || _warning "中转层联动清理有报错, 可在中转菜单复查残留。"
+        bash "$_ar_script" full-purge || { _warning "中转层联动清理有报错, 可在中转菜单复查残留。"; global_delete_failed=1; }
     else
         _warning "未找到 advanced_relay.sh, 中转/WARP 层未联动清理 (可用中转菜单 [7] 手动清空)。"
     fi
 
     _info "--- 全局删除: 普通 (sing-box 直连) ---"
-    _with_state_lock _delete_all_main_nodes_locked
+    _with_state_lock _delete_all_main_nodes_locked || { _error "普通节点全局删除失败。"; global_delete_failed=1; }
 
     _info "--- 全局删除: CF-B (Argo 隧道节点) ---"
     if [ -f "$ARGO_METADATA_FILE" ] && [ "$(jq 'length' "$ARGO_METADATA_FILE" 2>/dev/null || echo 0)" -gt 0 ]; then
         while IFS= read -r tag; do
             [ -n "$tag" ] || continue
             if [ -n "$tn_p4" ]; then
-                bash "$tn_p4" delete "$tag"
+                bash "$tn_p4" delete "$tag" || { _error "Argo 节点删除失败: $tag"; global_delete_failed=1; }
             else
-                _delete_argo_node "$tag"
+                _delete_argo_node "$tag" || { _error "Argo 节点删除失败: $tag"; global_delete_failed=1; }
             fi
         done < <(jq -r 'keys_unsorted[]' "$ARGO_METADATA_FILE" 2>/dev/null)
     else
@@ -7938,11 +8083,15 @@ _delete_all_nodes_all_kinds() {
 
     _info "--- 全局删除: CF-A (Cloudflare+OriginRules) ---"
     if [ -s /etc/sing-box-cf-lite/state.json ] && [ -n "$cf_script" ]; then
-        bash "$cf_script" delete
+        bash "$cf_script" delete || { _error "CF-A 节点删除失败。"; global_delete_failed=1; }
     else
         _info "没有 CF-A 节点。"
     fi
 
+    if [ "$global_delete_failed" -ne 0 ]; then
+        _error "全局删除未完全成功，请检查上方报错与残留。"
+        return 1
+    fi
     _success "全局删除完成。"
 }
 
@@ -8004,7 +8153,7 @@ _modify_node_dispatch() {
     [ "$num" -eq 0 ] && return
     [ "$num" -le "${#labels[@]}" ] || { _error "编号超出范围。"; return; }
 
-    local index=$((num - 1))
+    local index=$((10#$num - 1))
     local kind="${kinds[$index]}"
     case "$kind" in
         NORMAL)
@@ -8059,21 +8208,26 @@ _delete_node() {
     done <<< "$primary_nodes"
 
     echo ""
-    echo -e "  ${RED}99)${NC} 删除所有主 sing-box 节点（保留 Argo/中转）"
+    local count=${#inbound_tags[@]}
+    if [ "$count" -lt 99 ]; then
+        echo -e "  ${RED}D)${NC} 删除所有主 sing-box 节点（保留 Argo/中转） ${YELLOW}(或输入 99)${NC}"
+    else
+        echo -e "  ${RED}D)${NC} 删除所有主 sing-box 节点（保留 Argo/中转）"
+    fi
     local num
     read -p "请输入要删除的节点编号 (输入 0 返回): " num
-    [[ "$num" =~ ^[0-9]+$ ]] || return
-    [ "$num" -eq 0 ] && return
-    if [ "$num" -eq 99 ]; then
+    if [[ "$num" =~ ^[Dd]$ ]] || { [ "$count" -lt 99 ] && [ "$num" = "99" ]; }; then
         local confirm_all
         read -p "$(echo -e ${RED}"确定删除所有主 sing-box 节点? 输入 yes 确认: "${NC})" confirm_all
         [ "$confirm_all" = "yes" ] || { _info "删除已取消。"; return; }
         _with_state_lock _delete_all_main_nodes_locked
         return
     fi
-    local count=${#inbound_tags[@]}
+    [[ "$num" =~ ^[0-9]+$ ]] || return
+    num=$((10#$num))
+    [ "$num" -eq 0 ] && return
     [ "$num" -le "$count" ] || { _error "编号超出范围。"; return; }
-    local index=$((num - 1)) confirm
+    local index=$((10#$num - 1)) confirm
     read -p "$(echo -e ${YELLOW}"确定要删除节点 ${display_names[$index]} 吗? (y/N): "${NC})" confirm
     [[ "$confirm" =~ ^[Yy]$ ]] || { _info "删除已取消。"; return; }
     _with_state_lock _delete_one_main_node_locked \
@@ -8187,7 +8341,7 @@ _dns_config_menu() {
         echo ""
         echo -e "    ${YELLOW}[0]${NC} 返回主菜单"
         echo ""
-        read -p "  请输入选项 [0-8]: " choice
+        if ! read -p "  请输入选项 [0-8]: " choice; then return; fi
 
         dns_address=""
         dns_strategy="$current_strategy"
@@ -8216,7 +8370,7 @@ _dns_config_menu() {
                 echo "    2) prefer_ipv6（IPv6 优先）"
                 echo "    3) ipv4_only（仅 IPv4）"
                 echo "    4) ipv6_only（仅 IPv6）"
-                read -p "  请选择解析策略 [1-4]: " strategy_choice
+                if ! read -p "  请选择解析策略 [1-4]: " strategy_choice; then return; fi
                 case "$strategy_choice" in
                     1) dns_strategy="prefer_ipv4" ;;
                     2) dns_strategy="prefer_ipv6" ;;
@@ -8242,7 +8396,9 @@ _dns_config_menu() {
 
         echo ""
         _info "准备设置 DNS 为 ${dns_address}，解析策略为 ${dns_strategy}。"
-        read -r -p "  确认保存并重启 sing-box？[Y/n]: " confirm
+        if ! read -r -p "  确认保存并重启 sing-box？[Y/n]: " confirm; then
+            return
+        fi
         if [[ "$confirm" =~ ^[Nn]$ ]]; then
             continue
         fi
@@ -8312,7 +8468,7 @@ _validate_tls_key_pair() {
 # 以服务器配置和规范化元数据为唯一事实源，完整重建客户端 YAML 与分享链接。
 _refresh_modified_node_artifacts() {
     local tag="$1" old_proxy_name="$2"
-    local node variant port metadata name client_server share_link proxy_name
+    local node variant port metadata name client_server client_port share_link proxy_name
     node=$(jq -c --arg tag "$tag" '.inbounds[]? | select(.tag == $tag)' "$CONFIG_FILE" 2>/dev/null | head -n 1) || return 1
     [ -n "$node" ] || { _error "无法重建节点产物：节点不存在。"; return 1; }
     variant=$(_detect_main_node_variant "$tag")
@@ -8338,17 +8494,34 @@ _refresh_modified_node_artifacts() {
     client_server=$(_normalize_client_server "$client_server")
     [ -n "$client_server" ] || { _error "无法确定客户端连接地址。"; return 1; }
 
+    # 暴露端口: 元数据 clientPort 优先; 存量节点依次从旧分享链接、旧 YAML 恢复;
+    # 都没有才等于监听端口。刷新/改名/改认证不得把 NAT 暴露端口打回内部端口。
+    client_port=$(printf '%s' "$metadata" | jq -r '.clientPort // empty')
+    if ! [[ "$client_port" =~ ^[0-9]+$ ]] || [ "$client_port" -lt 1 ] || [ "$client_port" -gt 65535 ]; then
+        client_port=""
+        share_link=$(printf '%s' "$metadata" | jq -r '.share_link // empty')
+        client_port=$(_legacy_link_port "$share_link" 2>/dev/null || true)
+    fi
+    if ! [[ "$client_port" =~ ^[0-9]+$ ]] || [ "$client_port" -lt 1 ] || [ "$client_port" -gt 65535 ]; then
+        client_port=""
+        [ -n "$proxy_name" ] && client_port=$(_get_proxy_field "$proxy_name" '.port // ""')
+    fi
+    if ! [[ "$client_port" =~ ^[0-9]+$ ]] || [ "$client_port" -lt 1 ] || [ "$client_port" -gt 65535 ]; then
+        client_port="$port"
+    fi
+
     _atomic_modify_json "$METADATA_FILE" '
         . + {($tag): ((.[$tag] // {}) + {
-            name:$name, owner:"singbox-main", variant:$variant, clientServer:$server
+            name:$name, owner:"singbox-main", variant:$variant, clientServer:$server,
+            clientPort:($client_port | tonumber)
         } | if has("yaml") then . else .yaml = ($variant != "any-reality") end)}
-    ' --arg tag "$tag" --arg name "$name" --arg variant "$variant" --arg server "$client_server" || return 1
+    ' --arg tag "$tag" --arg name "$name" --arg variant "$variant" --arg server "$client_server" --arg client_port "$client_port" || return 1
 
     local yaml_enabled
     yaml_enabled=$(jq -r --arg tag "$tag" '.[$tag].yaml // true' "$METADATA_FILE" 2>/dev/null)
     if [ "$yaml_enabled" = "true" ]; then
         [ -n "$proxy_name" ] || { _error "找不到节点对应的 Clash YAML 条目。"; return 1; }
-        export OLD_NAME="$proxy_name" NEW_NAME="$name" NODE_SERVER="$client_server" NODE_PORT="$port"
+        export OLD_NAME="$proxy_name" NEW_NAME="$name" NODE_SERVER="$client_server" NODE_PORT="$client_port"
         _atomic_modify_yaml "$CLASH_YAML_FILE" '
             (.proxies[] | select(.name == env(OLD_NAME))) |=
                 (.name = env(NEW_NAME) | .server = env(NODE_SERVER) | .port = (env(NODE_PORT) | tonumber))
@@ -8370,7 +8543,7 @@ _refresh_modified_node_artifacts() {
                 export NODE_UUID="$uuid" NODE_SNI="$sni" NODE_PUBLIC_KEY="$public_key" NODE_SHORT_ID="$short_id"
                 _atomic_modify_yaml "$CLASH_YAML_FILE" '(.proxies[] | select(.name == env(NEW_NAME))) |= (.uuid = env(NODE_UUID) | .servername = env(NODE_SNI) | .["reality-opts"]["public-key"] = env(NODE_PUBLIC_KEY) | .["reality-opts"]["short-id"] = env(NODE_SHORT_ID))' || return 1
             fi
-            _show_node_link "$variant" "$name" "$client_server" "$port" "$tag" "$uuid" "$sni" "$public_key" "$short_id" "xtls-rprx-vision" || return 1
+            _show_node_link "$variant" "$name" "$client_server" "$client_port" "$tag" "$uuid" "$sni" "$public_key" "$short_id" "xtls-rprx-vision" || return 1
             ;;
         vless-ws-tls|vless-grpc-tls)
             uuid=$(printf '%s' "$node" | jq -r '.users[0].uuid')
@@ -8383,19 +8556,19 @@ _refresh_modified_node_artifacts() {
                 path=$(printf '%s' "$node" | jq -r '.transport.path // "/"')
                 export NODE_PATH="$path"
                 _atomic_modify_yaml "$CLASH_YAML_FILE" '(.proxies[] | select(.name == env(NEW_NAME))) |= (.uuid = env(NODE_UUID) | .sni = env(NODE_SNI) | ."skip-cert-verify" = (env(NODE_SKIP_VERIFY) == "true") | .["ws-opts"].path = env(NODE_PATH) | .["ws-opts"].headers.Host = env(NODE_SNI))' || return 1
-                _show_node_link "$variant" "$name" "$client_server" "$port" "$tag" "$uuid" "$sni" "$path" "$skip_verify" "$cert_path" || return 1
+                _show_node_link "$variant" "$name" "$client_server" "$client_port" "$tag" "$uuid" "$sni" "$path" "$skip_verify" "$cert_path" || return 1
             else
                 service_name=$(printf '%s' "$node" | jq -r '.transport.service_name // empty')
                 export NODE_SERVICE="$service_name"
                 _atomic_modify_yaml "$CLASH_YAML_FILE" '(.proxies[] | select(.name == env(NEW_NAME))) |= (.uuid = env(NODE_UUID) | .servername = env(NODE_SNI) | ."skip-cert-verify" = (env(NODE_SKIP_VERIFY) == "true") | .["grpc-opts"]["grpc-service-name"] = env(NODE_SERVICE))' || return 1
-                _show_node_link "$variant" "$name" "$client_server" "$port" "$tag" "$uuid" "$sni" "$service_name" "$skip_verify" "$cert_path" || return 1
+                _show_node_link "$variant" "$name" "$client_server" "$client_port" "$tag" "$uuid" "$sni" "$service_name" "$skip_verify" "$cert_path" || return 1
             fi
             ;;
         vless-tcp)
             uuid=$(printf '%s' "$node" | jq -r '.users[0].uuid')
             export NODE_UUID="$uuid"
             _atomic_modify_yaml "$CLASH_YAML_FILE" '(.proxies[] | select(.name == env(NEW_NAME))).uuid = env(NODE_UUID)' || return 1
-            _show_node_link "$variant" "$name" "$client_server" "$port" "$tag" "$uuid" || return 1
+            _show_node_link "$variant" "$name" "$client_server" "$client_port" "$tag" "$uuid" || return 1
             ;;
         trojan-ws-tls)
             password=$(printf '%s' "$node" | jq -r '.users[0].password')
@@ -8406,7 +8579,7 @@ _refresh_modified_node_artifacts() {
             skip_verify=$(_get_proxy_field "$name" '.["skip-cert-verify"] // false')
             export NODE_PASSWORD="$password" NODE_SNI="$sni" NODE_PATH="$path" NODE_SKIP_VERIFY="$skip_verify"
             _atomic_modify_yaml "$CLASH_YAML_FILE" '(.proxies[] | select(.name == env(NEW_NAME))) |= (.password = env(NODE_PASSWORD) | .sni = env(NODE_SNI) | ."skip-cert-verify" = (env(NODE_SKIP_VERIFY) == "true") | .["ws-opts"].path = env(NODE_PATH) | .["ws-opts"].headers.Host = env(NODE_SNI))' || return 1
-            _show_node_link "$variant" "$name" "$client_server" "$port" "$tag" "$password" "$sni" "$path" "$skip_verify" "$cert_path" || return 1
+            _show_node_link "$variant" "$name" "$client_server" "$client_port" "$tag" "$password" "$sni" "$path" "$skip_verify" "$cert_path" || return 1
             ;;
         anytls)
             password=$(printf '%s' "$node" | jq -r '.users[0].password')
@@ -8417,7 +8590,7 @@ _refresh_modified_node_artifacts() {
             skip_verify=$(_get_proxy_field "$name" '.["skip-cert-verify"] // false')
             export NODE_PASSWORD="$password" NODE_SNI="$sni" NODE_SKIP_VERIFY="$skip_verify"
             _atomic_modify_yaml "$CLASH_YAML_FILE" '(.proxies[] | select(.name == env(NEW_NAME))) |= (.password = env(NODE_PASSWORD) | .sni = env(NODE_SNI) | ."skip-cert-verify" = (env(NODE_SKIP_VERIFY) == "true"))' || return 1
-            _show_node_link "$variant" "$name" "$client_server" "$port" "$tag" "$password" "$sni" "$skip_verify" "$cert_path" || return 1
+            _show_node_link "$variant" "$name" "$client_server" "$client_port" "$tag" "$password" "$sni" "$skip_verify" "$cert_path" || return 1
             ;;
         any-reality)
             password=$(printf '%s' "$node" | jq -r '.users[0].password')
@@ -8425,7 +8598,7 @@ _refresh_modified_node_artifacts() {
             public_key=$(jq -r --arg tag "$tag" '.[$tag].publicKey // empty' "$METADATA_FILE")
             short_id=$(printf '%s' "$node" | jq -r '.tls.reality.short_id[0] // empty')
             [ -n "$public_key" ] || { _error "Any-Reality 公钥元数据缺失，无法安全重建分享链接。"; return 1; }
-            _show_node_link "$variant" "$name" "$client_server" "$port" "$tag" "$password" "$sni" "$public_key" "$short_id" || return 1
+            _show_node_link "$variant" "$name" "$client_server" "$client_port" "$tag" "$password" "$sni" "$public_key" "$short_id" || return 1
             ;;
         hysteria2)
             password=$(printf '%s' "$node" | jq -r '.users[0].password')
@@ -8450,7 +8623,7 @@ _refresh_modified_node_artifacts() {
             else
                 _atomic_modify_yaml "$CLASH_YAML_FILE" 'del(.proxies[] | select(.name == env(NEW_NAME)) | .ports)' || return 1
             fi
-            _show_node_link "$variant" "$name" "$client_server" "$port" "$tag" "$password" "$sni" "$obfs_password" "$hop" "$skip_verify" || return 1
+            _show_node_link "$variant" "$name" "$client_server" "$client_port" "$tag" "$password" "$sni" "$obfs_password" "$hop" "$skip_verify" || return 1
             ;;
         tuic)
             uuid=$(printf '%s' "$node" | jq -r '.users[0].uuid')
@@ -8462,14 +8635,14 @@ _refresh_modified_node_artifacts() {
             skip_verify=$(_get_proxy_field "$name" '.["skip-cert-verify"] // true')
             export NODE_UUID="$uuid" NODE_PASSWORD="$password" NODE_SNI="$sni" NODE_SKIP_VERIFY="$skip_verify"
             _atomic_modify_yaml "$CLASH_YAML_FILE" '(.proxies[] | select(.name == env(NEW_NAME))) |= (.uuid = env(NODE_UUID) | .password = env(NODE_PASSWORD) | .sni = env(NODE_SNI) | ."skip-cert-verify" = (env(NODE_SKIP_VERIFY) == "true"))' || return 1
-            _show_node_link "$variant" "$name" "$client_server" "$port" "$tag" "$uuid" "$password" "$sni" "$skip_verify" || return 1
+            _show_node_link "$variant" "$name" "$client_server" "$client_port" "$tag" "$uuid" "$password" "$sni" "$skip_verify" || return 1
             ;;
         shadowsocks)
             method=$(printf '%s' "$node" | jq -r '.method')
             password=$(printf '%s' "$node" | jq -r '.password')
             export NODE_METHOD="$method" NODE_PASSWORD="$password"
             _atomic_modify_yaml "$CLASH_YAML_FILE" '(.proxies[] | select(.name == env(NEW_NAME))) |= (.cipher = env(NODE_METHOD) | .password = env(NODE_PASSWORD))' || return 1
-            _show_node_link "$variant" "$name" "$client_server" "$port" "$tag" "$method" "$password" || return 1
+            _show_node_link "$variant" "$name" "$client_server" "$client_port" "$tag" "$method" "$password" || return 1
             ;;
         shadowsocks-shadowtls)
             inner_tag=$(printf '%s' "$node" | jq -r '.detour // empty')
@@ -8479,14 +8652,14 @@ _refresh_modified_node_artifacts() {
             password=$(jq -r --arg tag "$inner_tag" '.inbounds[]? | select(.tag == $tag) | .password // empty' "$CONFIG_FILE")
             export NODE_METHOD="$method" NODE_PASSWORD="$password" NODE_SHADOW_PASSWORD="$shadow_password" NODE_SNI="$sni"
             _atomic_modify_yaml "$CLASH_YAML_FILE" '(.proxies[] | select(.name == env(NEW_NAME))) |= (.cipher = env(NODE_METHOD) | .password = env(NODE_PASSWORD) | .["plugin-opts"].host = env(NODE_SNI) | .["plugin-opts"].password = env(NODE_SHADOW_PASSWORD))' || return 1
-            _show_node_link "$variant" "$name" "$client_server" "$port" "$tag" "$method" "$password" "$shadow_password" "$sni" || return 1
+            _show_node_link "$variant" "$name" "$client_server" "$client_port" "$tag" "$method" "$password" "$shadow_password" "$sni" || return 1
             ;;
         socks)
             username=$(printf '%s' "$node" | jq -r '.users[0].username')
             password=$(printf '%s' "$node" | jq -r '.users[0].password')
             export NODE_USERNAME="$username" NODE_PASSWORD="$password"
             _atomic_modify_yaml "$CLASH_YAML_FILE" '(.proxies[] | select(.name == env(NEW_NAME))) |= (.username = env(NODE_USERNAME) | .password = env(NODE_PASSWORD))' || return 1
-            _show_node_link "$variant" "$name" "$client_server" "$port" "$tag" "$username" "$password" || return 1
+            _show_node_link "$variant" "$name" "$client_server" "$client_port" "$tag" "$username" "$password" || return 1
             ;;
         snell)
             # Snell 只有 psk + 版本: 入站 v5 / v6 与 mihomo 的 version 口径一致, 直接透传。
@@ -8504,7 +8677,7 @@ _refresh_modified_node_artifacts() {
             else
                 _atomic_modify_yaml "$CLASH_YAML_FILE" 'del(.proxies[] | select(.name == env(NEW_NAME)) | .mode)' || return 1
             fi
-            _show_node_link "snell" "$name" "$client_server" "$port" "$tag" "$psk" "$ver" || return 1
+            _show_node_link "snell" "$name" "$client_server" "$client_port" "$tag" "$psk" "$ver" || return 1
             ;;
     esac
 
@@ -8580,7 +8753,7 @@ _modify_port() (
         return
     fi
     
-    local index=$((num - 1))
+    local index=$((10#$num - 1))
     local tag_to_modify=${inbound_tags[$index]}
     local type_to_modify=${inbound_types[$index]}
     local old_port=${inbound_ports[$index]}
@@ -8606,12 +8779,29 @@ _modify_port() (
     local final_hop_start=""
     local final_hop_end=""
     
+    # 暴露端口与内部监听端口分离 (NAT) 时, 改内部端口保留暴露端口不变;
+    # 内外一致时暴露端口跟随新内部端口。
+    local old_client_port new_client_port=""
+    old_client_port=$(printf '%s' "$selected_metadata" | jq -r '.clientPort // empty')
+    if ! [[ "$old_client_port" =~ ^[0-9]+$ ]]; then
+        old_client_port=$(_legacy_link_port "$(printf '%s' "$selected_metadata" | jq -r '.share_link // empty')" 2>/dev/null || true)
+    fi
+    if ! [[ "$old_client_port" =~ ^[0-9]+$ ]]; then
+        local _ocp_proxy_name
+        _ocp_proxy_name=$(_find_proxy_name "$old_port" "$type_to_modify" "$tag_to_modify")
+        [ -n "$_ocp_proxy_name" ] && old_client_port=$(_get_proxy_field "$_ocp_proxy_name" '.port // ""')
+    fi
+    [[ "$old_client_port" =~ ^[0-9]+$ ]] && [ "$old_client_port" -ge 1 ] && [ "$old_client_port" -le 65535 ] || old_client_port="$old_port"
+
     _info "当前节点: ${display_name_to_modify} (${type_to_modify})"
     _info "当前端口: ${old_port}"
+    if [ "$old_client_port" != "$old_port" ]; then
+        _info "当前暴露端口: ${old_client_port} (NAT 映射, 改内部端口时保持不变)"
+    fi
     
-    if [ "$type_to_modify" = "hysteria2" ] && [ -f "$METADATA_FILE" ] && jq -e ".\"$tag_to_modify\"" "$METADATA_FILE" >/dev/null 2>&1; then
-        hop_info=$(jq -r ".\"$tag_to_modify\".portHopping // \"\"" "$METADATA_FILE" 2>/dev/null)
-        hop_mode=$(jq -r ".\"$tag_to_modify\".portHoppingMode // \"\"" "$METADATA_FILE" 2>/dev/null)
+    if [ "$type_to_modify" = "hysteria2" ] && [ -f "$METADATA_FILE" ] && jq -e --arg tag "$tag_to_modify" 'has($tag)' "$METADATA_FILE" >/dev/null 2>&1; then
+        hop_info=$(jq -r --arg tag "$tag_to_modify" '.[$tag].portHopping // ""' "$METADATA_FILE" 2>/dev/null)
+        hop_mode=$(jq -r --arg tag "$tag_to_modify" '.[$tag].portHoppingMode // ""' "$METADATA_FILE" 2>/dev/null)
         if [ -n "$hop_info" ] && [ -z "$hop_mode" ]; then
             if jq -e --arg prefix "${tag_to_modify}-hop-" '.inbounds[] | select(.tag | startswith($prefix))' "$CONFIG_FILE" >/dev/null 2>&1; then
                 hop_mode="native"
@@ -8632,6 +8822,11 @@ _modify_port() (
     if [ "$new_port" -eq "$old_port" ]; then
         _warning "新端口与当前端口相同，无需修改。"
         return
+    fi
+    if [ "$old_client_port" = "$old_port" ]; then
+        new_client_port="$new_port"
+    else
+        new_client_port="$old_client_port"
     fi
     
     local listen_proto="tcp"
@@ -8790,7 +8985,7 @@ _modify_port() (
     fi
 
     local proposed_new_tag proposed_new_inner proposed_old_proxy_name proposed_new_proxy_name
-    proposed_new_tag=$(echo "$tag_to_modify" | sed "s/${old_port}/${new_port}/g")
+    proposed_new_tag=$(_replace_port_token "$tag_to_modify" "$old_port" "$new_port")
     if [ "$proposed_new_tag" != "$tag_to_modify" ] && jq -e --arg tag "$proposed_new_tag" '.inbounds[]? | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null 2>&1; then
         _error "新 tag 已被其他节点占用: $proposed_new_tag"
         return 1
@@ -8803,7 +8998,7 @@ _modify_port() (
         if [[ "$shadowtls_inner_tag" == "$tag_to_modify"* ]]; then
             proposed_new_inner="${proposed_new_tag}${shadowtls_inner_tag#${tag_to_modify}}"
         else
-            proposed_new_inner=$(echo "$shadowtls_inner_tag" | sed "s/${old_port}/${new_port}/g")
+            proposed_new_inner=$(_replace_port_token "$shadowtls_inner_tag" "$old_port" "$new_port")
         fi
         if [ "$proposed_new_inner" != "$shadowtls_inner_tag" ] && jq -e --arg tag "$proposed_new_inner" '.inbounds[]? | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null 2>&1; then
             _error "新的 ShadowTLS 内层 tag 已被占用: $proposed_new_inner"
@@ -8840,7 +9035,7 @@ _modify_port() (
             _error "该 Clash 节点名仍被 Argo/Xray/中转共享引用，拒绝原地改名或改端口: $proposed_old_proxy_name"
             return 1
         fi
-        proposed_new_proxy_name=$(echo "$proposed_old_proxy_name" | sed "s/${old_port}/${new_port}/g")
+        proposed_new_proxy_name=$(_replace_port_token "$proposed_old_proxy_name" "$old_client_port" "$new_client_port")
         if [ "$proposed_new_proxy_name" != "$proposed_old_proxy_name" ]; then
             export PROXY_NAME="$proposed_new_proxy_name"
             if ${YQ_BINARY} eval '.proxies[] | select(.name == env(PROXY_NAME)) | .name' "$CLASH_YAML_FILE" 2>/dev/null | grep -Fxq "$proposed_new_proxy_name"; then
@@ -8867,7 +9062,7 @@ _modify_port() (
     _info "正在修改端口: ${old_port} -> ${new_port}"
     
     # 1. 修改 config.json 主节点端口（按 tag 精确匹配，避免过滤 hop 子节点后索引错位）
-    _atomic_modify_json "$CONFIG_FILE" "(.inbounds[] | select(.tag == \"$tag_to_modify\") | .listen_port) = $new_port" || return
+    _atomic_modify_json "$CONFIG_FILE" '(.inbounds[] | select(.tag == $tag) | .listen_port) = ($port | tonumber)' --arg tag "$tag_to_modify" --arg port "$new_port" || return
     
     # 2. 修改 clash.yaml (全链路同步模式)
     local old_proxy_name="$proposed_old_proxy_name"
@@ -8877,7 +9072,7 @@ _modify_port() (
         
         export OLD_NAME="$old_proxy_name"
         export NEW_NAME="$new_proxy_name"
-        export NEW_PORT_VAL="$new_port"
+        export NEW_PORT_VAL="$new_client_port"
         
         # 原子改名与改端口
         _atomic_modify_yaml "$CLASH_YAML_FILE" '(.proxies[] | select(.name == env(OLD_NAME)) | .name) = env(NEW_NAME)' || return 1
@@ -8899,31 +9094,32 @@ _modify_port() (
     # 3. 同步更新元数据中的备注名与 HY2 跳跃状态。分享链接在所有
     # 服务端、YAML 和 tag 变更完成后由统一构建器重新生成。
     if [ -f "$METADATA_FILE" ]; then
-        if jq -e ".\"$tag_to_modify\"" "$METADATA_FILE" >/dev/null 2>&1; then
+        if jq -e --arg tag "$tag_to_modify" 'has($tag)' "$METADATA_FILE" >/dev/null 2>&1; then
             local current_meta_name
-            current_meta_name=$(jq -r ".\"$tag_to_modify\".name // \"\"" "$METADATA_FILE")
+            current_meta_name=$(jq -r --arg tag "$tag_to_modify" '.[$tag].name // ""' "$METADATA_FILE")
             if [ -n "$current_meta_name" ]; then
                 local new_meta_name
-                new_meta_name=$(echo "$current_meta_name" | sed "s/${old_port}/${new_port}/g")
+                new_meta_name=$(_replace_port_token "$current_meta_name" "$old_client_port" "$new_client_port")
                 if [ "$new_meta_name" != "$current_meta_name" ]; then
-                    _atomic_modify_json "$METADATA_FILE" ".\"$tag_to_modify\".name = \"$new_meta_name\"" || return
+                    _atomic_modify_json "$METADATA_FILE" '.[$tag].name = $name' --arg tag "$tag_to_modify" --arg name "$new_meta_name" || return
                 fi
             fi
+            _atomic_modify_json "$METADATA_FILE" '.[$tag].clientPort = ($port | tonumber)' --arg tag "$tag_to_modify" --arg port "$new_client_port" || return
             if [ -n "$hop_info" ]; then
                 if [ -n "$final_hop_info" ]; then
-                    _atomic_modify_json "$METADATA_FILE" ".\"$tag_to_modify\".portHopping = \"$final_hop_info\"" || return
+                    _atomic_modify_json "$METADATA_FILE" '.[$tag].portHopping = $hop' --arg tag "$tag_to_modify" --arg hop "$final_hop_info" || return
                     if [ -n "$hop_mode" ]; then
-                        _atomic_modify_json "$METADATA_FILE" ".\"$tag_to_modify\".portHoppingMode = \"$hop_mode\"" || return
+                        _atomic_modify_json "$METADATA_FILE" '.[$tag].portHoppingMode = $mode' --arg tag "$tag_to_modify" --arg mode "$hop_mode" || return
                     fi
                 else
-                    _atomic_modify_json "$METADATA_FILE" "del(.\"$tag_to_modify\".portHopping, .\"$tag_to_modify\".portHoppingMode)" || return
+                    _atomic_modify_json "$METADATA_FILE" 'del(.[$tag].portHopping, .[$tag].portHoppingMode)' --arg tag "$tag_to_modify" || return
                 fi
             fi
         fi
     fi
 
     # 4. 通用 tag 重命名（所有含端口的 tag 都可能需要更新）
-    local new_tag=$(echo "$tag_to_modify" | sed "s/${old_port}/${new_port}/g")
+    local new_tag=$(_replace_port_token "$tag_to_modify" "$old_port" "$new_port")
     if [ "$new_tag" != "$tag_to_modify" ]; then
         # 4a. 处理证书文件重命名（仅 Hysteria2, TUIC, AnyTLS 有独立证书）
         if [ "$type_to_modify" == "hysteria2" ] || [ "$type_to_modify" == "tuic" ] || [ "$type_to_modify" == "anytls" ]; then
@@ -8934,8 +9130,8 @@ _modify_port() (
             if [ -f "$old_cert" ] && [ -f "$old_key" ]; then
                 mv -- "$old_cert" "$new_cert" || return 1
                 mv -- "$old_key" "$new_key" || return 1
-                _atomic_modify_json "$CONFIG_FILE" "(.inbounds[] | select(.tag == \"$tag_to_modify\") | .tls.certificate_path) = \"$new_cert\"" || return
-                _atomic_modify_json "$CONFIG_FILE" "(.inbounds[] | select(.tag == \"$tag_to_modify\") | .tls.key_path) = \"$new_key\"" || return
+                _atomic_modify_json "$CONFIG_FILE" '(.inbounds[] | select(.tag == $tag) | .tls.certificate_path) = $path' --arg tag "$tag_to_modify" --arg path "$new_cert" || return
+                _atomic_modify_json "$CONFIG_FILE" '(.inbounds[] | select(.tag == $tag) | .tls.key_path) = $path' --arg tag "$tag_to_modify" --arg path "$new_key" || return
             fi
         fi
         
@@ -8945,7 +9141,7 @@ _modify_port() (
             if [[ "$shadowtls_inner_tag" == "$tag_to_modify"* ]]; then
                 new_shadowtls_inner_tag="${new_tag}${shadowtls_inner_tag#${tag_to_modify}}"
             else
-                new_shadowtls_inner_tag=$(echo "$shadowtls_inner_tag" | sed "s/${old_port}/${new_port}/g")
+                new_shadowtls_inner_tag=$(_replace_port_token "$shadowtls_inner_tag" "$old_port" "$new_port")
             fi
             _atomic_modify_json "$CONFIG_FILE" '
                 (.inbounds[] | select(.tag == $outer) | .tag) = $new_outer
@@ -8974,7 +9170,7 @@ _modify_port() (
         fi
         
         # 4c. 迁移 metadata.json 中的 key (旧tag -> 新tag)
-        if [ -f "$METADATA_FILE" ] && jq -e ".\"$tag_to_modify\"" "$METADATA_FILE" >/dev/null 2>&1; then
+        if [ -f "$METADATA_FILE" ] && jq -e --arg tag "$tag_to_modify" 'has($tag)' "$METADATA_FILE" >/dev/null 2>&1; then
             local meta_content=$(jq --arg tag "$tag_to_modify" '.[$tag]' "$METADATA_FILE")
             if [ "$type_to_modify" = "shadowtls" ]; then
                 meta_content=$(printf '%s' "$meta_content" | jq --arg inner "$new_shadowtls_inner_tag" '.inner_tag = $inner')
@@ -9032,9 +9228,9 @@ _modify_port() (
                 _info "已移除端口跳跃映射。"
             fi
         elif [ "$hop_mode" = "native" ]; then
-            _atomic_modify_json "$CONFIG_FILE" ".inbounds |= map(select(.tag | startswith(\"${tag_to_modify}-hop-\") | not))" || return
+            _atomic_modify_json "$CONFIG_FILE" '.inbounds |= map(select((.tag // "") | startswith($prefix) | not))' --arg prefix "${tag_to_modify}-hop-" || return
             if [ -n "$new_tag" ] && [ "$new_tag" != "$tag_to_modify" ]; then
-                _atomic_modify_json "$CONFIG_FILE" ".inbounds |= map(select(.tag | startswith(\"${new_tag}-hop-\") | not))" || return
+                _atomic_modify_json "$CONFIG_FILE" '.inbounds |= map(select((.tag // "") | startswith($prefix) | not))' --arg prefix "${new_tag}-hop-" || return
             fi
             if [ -n "$final_hop_info" ]; then
                 # 证书路径必须沿用主节点 (可能是 [6] 申请的受管证书), 不能重新拼自签路径
@@ -9059,7 +9255,7 @@ _modify_port() (
                     batch_array=$(echo "$batch_array" | jq --arg t "$hop_tag" --arg p "$p" --arg pw "$hy2_password" --arg cert "$cert_path" --arg key "$key_path" --arg op "$hy2_obfs_password" '. += [{"type":"hysteria2","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"password":$pw}],"tls":{"enabled":true,"alpn":["h3"],"certificate_path":$cert,"key_path":$key}} | if $op != "" then .obfs={"type":"salamander","password":$op} else . end]')
                 done
                 if [ "$(echo "$batch_array" | jq 'length')" -gt 0 ]; then
-                    _atomic_modify_json "$CONFIG_FILE" ".inbounds += $batch_array" || return
+                    _merge_new_inbounds "$batch_array" || return
                 fi
                 _info "已重建原生端口跳跃子节点，范围: ${final_hop_info}"
                 if [ "$skipped" -gt 0 ]; then
@@ -9369,9 +9565,15 @@ _modify_node_apply() (
 )
 
 _confirm_node_change() {
-    local confirm
-    read -r -p "确认保存并应用本次修改？[Y/n]: " confirm
-    [[ "$confirm" =~ ^[Nn]$ ]] && return 1
+    local confirm=""
+    if ! read -r -p "确认保存并应用本次修改？[y/N]: " confirm; then
+        _info "输入已结束 (EOF)，修改已取消。"
+        return 1
+    fi
+    if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+        _info "修改已取消。"
+        return 1
+    fi
     _modify_node_apply "$@"
 }
 
@@ -9396,7 +9598,7 @@ _modify_node() {
     [[ "$num" =~ ^[0-9]+$ ]] || { _error "请输入有效编号。"; return 1; }
     [ "$num" -ne 0 ] || return
     count=${#tags[@]}; [ "$num" -le "$count" ] || { _error "编号超出范围。"; return 1; }
-    index=$((num - 1)); tag=${tags[$index]}; type=${types[$index]}; port=${ports[$index]}; display_name=${names[$index]}
+    index=$((10#$num - 1)); tag=${tags[$index]}; type=${types[$index]}; port=${ports[$index]}; display_name=${names[$index]}
     variant=$(_detect_main_node_variant "$tag")
     proxy_name=$(_find_proxy_name "$port" "$type" "$tag")
     local expected_node expected_metadata choice
@@ -10519,8 +10721,8 @@ EOF
             echo -e "  重启时间: ${GREEN}每天 ${time_str}${NC} (服务器时区)"
                 
                 # 计算对应的北京时间
-                local beijing_hour=$((hour + diff_hours))
-                local beijing_min=$((min + diff_remaining_mins))
+                local beijing_hour=$((10#$hour + diff_hours))
+                local beijing_min=$((10#$min + diff_remaining_mins))
                 
                 # 处理分钟溢出
                 if [ $beijing_min -ge 60 ]; then
@@ -10766,7 +10968,10 @@ _add_trio_quick() {
     local in_port="" out_port=""
     while true; do
         local p_input=""
-        read -p "填端口 (内部:暴露, 单填=内外一致, 回车=随机 30000-50000): " p_input
+        if ! read -p "填端口 (内部:暴露, 单填=内外一致, 回车=随机 30000-50000): " p_input; then
+            _error "输入已结束 (EOF)，三合一已取消，未部署任何节点。"
+            return 1
+        fi
         # SX: 兼容 半角/全角 冒号与逗号、多余空格, 去掉 SSH 客户端可能带入的 CR;
         #     不依赖 tr/xargs (busybox 与 GNU 行为差异会把 "443:36000" 误判成格式错误)
         p_input="${p_input//：/:}"
@@ -11090,7 +11295,7 @@ _batch_create_nodes() {
         fi
     done
 
-    unset BATCH_MODE BATCH_PORT BATCH_SNI BATCH_HY2_OBFS BATCH_HY2_HOP BATCH_SS_VARIANT BATCH_ANYTLS_MODE BATCH_IP BATCH_GRPC_TLS_DOMAIN BATCH_GRPC_SERVICE_NAME BATCH_CERT_MODE BATCH_CERT_PATH BATCH_CERT_KEY_PATH BATCH_CERT_DOMAIN
+    unset BATCH_MODE BATCH_PORT BATCH_LINK_PORT BATCH_SNI BATCH_HY2_OBFS BATCH_HY2_HOP BATCH_SS_VARIANT BATCH_ANYTLS_MODE BATCH_IP BATCH_GRPC_TLS_DOMAIN BATCH_GRPC_SERVICE_NAME BATCH_CERT_MODE BATCH_CERT_PATH BATCH_CERT_KEY_PATH BATCH_CERT_DOMAIN
 
     if [ "$batch_failed" != false ]; then
         _error "批量创建在第 $((bulk_idx + 1)) 个节点失败，整批操作将回滚。"
@@ -11182,7 +11387,7 @@ _show_more_protocols_menu() {
         echo -e "    ${YELLOW}[0]${NC} 返回"
         echo ""
         local c
-        read -p "  请输入选项 [0-6]: " c
+        if ! read -p "  请输入选项 [0-6]: " c; then return; fi
         case $c in
             1) _run_main_create_transaction _add_snell; _pause_back ;;
             2) _run_main_create_transaction _add_anytls; _pause_back ;;
@@ -11438,13 +11643,13 @@ _sni_preset_menu() {
         echo -e "    ${YELLOW}[0]${NC} 返回"
         echo ""
         local c
-        read -p "  选编号即设为默认 [1-$n / R / 0]: " c
+        if ! read -p "  选编号即设为默认 [1-$n / R / 0]: " c; then return; fi
         case "$c" in
             0) return ;;
             R|r) _sni_probe_all_save; _pause_back; continue ;;
             *)
                 if [[ "$c" =~ ^[0-9]+$ ]] && [ "$c" -ge 1 ] && [ "$c" -le "$n" ]; then
-                    local pick="${rows[$((c-1))]}"
+                    local pick="${rows[$((10#$c - 1))]}"
                     local _k _d _t _tt _p _s
                     IFS='|' read -r _k _d _t _tt _p _s <<< "$pick"
                     if [ "$_s" = "fail" ]; then
@@ -11482,7 +11687,7 @@ _set_default_sni() {
         echo -e "    ${YELLOW}[0]${NC} 返回"
         echo ""
         local c
-        read -p "  请输入选项 [0-3]: " c
+        if ! read -p "  请输入选项 [0-3]: " c; then return; fi
         case "$c" in
             1) _sni_preset_menu ;;
             2)
@@ -11792,36 +11997,59 @@ main() {
     _main_menu
 }
 
-# 解析命令行参数
-while [[ $# -gt 0 ]]; do
+# 解析命令行参数: 未知参数直接报错, 不再逐个 shift 掉后进交互菜单
+# (拼写错误/自动化调用传错参数时, 进菜单挂等 stdin 是最坏结果)。
+_cli_usage_error() {
+    echo "[错误] 未知参数: $1" >&2
+    echo "用法: singbox.sh [keepalive|cleanup-logs|cfa-apply <payload.json>|cfa-remove|install-singbox [版本]|ensure-singbox]" >&2
+    echo "      不带参数进入交互菜单。" >&2
+    exit 2
+}
+
+if [ $# -gt 0 ]; then
     case "$1" in
         keepalive)
+            [ $# -eq 1 ] || _cli_usage_error "$2"
             _argo_keepalive
             exit 0
             ;;
         cleanup-logs)
+            [ $# -eq 1 ] || _cli_usage_error "$2"
             _cleanup_runtime_logs
             exit $?
             ;;
         cfa-apply)
-            # SX: CF-A (cf_lite) 无头接入 —— payload {"inbounds":[...]} 原子并入主配置
-            shift
-            [ -n "${1:-}" ] || { echo "[错误] 用法: singbox.sh cfa-apply <payload.json>" >&2; exit 1; }
-            [ -f "${1}" ] || { echo "[错误] payload 文件不存在: $1" >&2; exit 1; }
+            [ $# -eq 2 ] || { echo "[错误] 用法: singbox.sh cfa-apply <payload.json>" >&2; exit 1; }
+            [ -f "$2" ] || { echo "[错误] payload 文件不存在: $2" >&2; exit 1; }
             _cfa_headless_init
-            _with_state_lock _cfa_apply_impl "$1"
+            _with_state_lock _cfa_apply_impl "$2"
             exit $?
             ;;
         cfa-remove)
+            [ $# -eq 1 ] || _cli_usage_error "$2"
             _cfa_headless_init
             _with_state_lock _cfa_remove_impl
             exit $?
             ;;
+        install-singbox)
+            [ $# -le 2 ] || _cli_usage_error "$3"
+            _check_root
+            _detect_init_system
+            _install_or_update_singbox "${2:-latest}"
+            exit $?
+            ;;
+        ensure-singbox)
+            [ $# -eq 1 ] || _cli_usage_error "$2"
+            _check_root
+            _detect_init_system
+            _require_singbox
+            exit $?
+            ;;
         *)
-            shift
+            _cli_usage_error "$1"
             ;;
     esac
-done
+fi
 
 # SX: 非交互自动安装内核入口（避免参数传递问题）
 if [ "${SX_AUTO_INSTALL_CORE:-0}" = "1" ]; then
@@ -11831,29 +12059,4 @@ if [ "${SX_AUTO_INSTALL_CORE:-0}" = "1" ]; then
     exit $?
 fi
 
-case "${1:-}" in
-    install-singbox)
-        shift
-        _check_root
-        _detect_init_system
-        _install_or_update_singbox "${1:-latest}"
-        exit $?
-        ;;
-    ensure-singbox)
-        _check_root
-        _detect_init_system
-        _require_singbox
-        exit $?
-        ;;
-    *)
-        main "$@"
-        ;;
-esac
-
-
-
-
-
-
-
-
+main

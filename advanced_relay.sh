@@ -21,7 +21,7 @@ umask 077
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 SINGBOX_DIR="/usr/local/etc/sing-box"
 SINGBOX_BIN="/usr/local/bin/sing-box"
-GITHUB_RAW_BASE="https://raw.githubusercontent.com/0xdabiaoge/singbox-lite/main"
+GITHUB_RAW_BASE="https://raw.githubusercontent.com/XIEBROxzz/sx-cf-lite/main"
 
 # [整合方案] 检测父进程导出的工具函数
 # 如果独立运行且函数缺失，可在此定义最简兜底逻辑 (可选)
@@ -120,7 +120,8 @@ RELAY_RULES_NORMALIZE_FLT='
 '
 
 _valid_port() {
-    [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+    # 限 5 位防超大数字让 [ -le ] 溢出报错被当未超限; 10# 防 08 八进制
+    [[ "$1" =~ ^[0-9]{1,5}$ ]] && [ "$((10#$1))" -ge 1 ] && [ "$((10#$1))" -le 65535 ]
 }
 
 _valid_ipv4_literal() {
@@ -595,6 +596,7 @@ _save_nftables_rules() {
         fi
     else
         rm -f -- "$nft_tmp"
+        _warn "nftables 规则持久化失败, 重启后规则可能丢失或旧规则复活"
         return 1
     fi
 }
@@ -1307,7 +1309,7 @@ _manual_http_outbound() {
 
     if [ "$enable_tls" = true ]; then
         if [ -n "$username" ]; then
-            jq -n --arg server "$server" --argjson port "$port" --arg sni "$sni" --arg username "$username" --arg password "$password" \
+            jq -n --arg server "$server" --argjson port "$port" --arg sni "$sni" --arg username "$username" --rawfile password <(printf '%s' "$password") \
                 '{type:"http",tag:"TEMP_TAG",server:$server,server_port:$port,username:$username,password:$password,tls:{enabled:true,server_name:$sni,insecure:false}}'
         else
             jq -n --arg server "$server" --argjson port "$port" --arg sni "$sni" \
@@ -1315,7 +1317,7 @@ _manual_http_outbound() {
         fi
     else
         if [ -n "$username" ]; then
-            jq -n --arg server "$server" --argjson port "$port" --arg username "$username" --arg password "$password" \
+            jq -n --arg server "$server" --argjson port "$port" --arg username "$username" --rawfile password <(printf '%s' "$password") \
                 '{type:"http",tag:"TEMP_TAG",server:$server,server_port:$port,username:$username,password:$password}'
         else
             jq -n --arg server "$server" --argjson port "$port" \
@@ -1350,7 +1352,7 @@ _manual_socks_outbound() {
             sleep 2   # SX: 报错停留, 免被菜单 clear 瞬间擦掉
             return 1
         fi
-        jq -n --arg server "$server" --argjson port "$port" --arg username "$username" --arg password "$password" \
+        jq -n --arg server "$server" --argjson port "$port" --arg username "$username" --rawfile password <(printf '%s' "$password") \
             '{type:"socks",tag:"TEMP_TAG",server:$server,server_port:$port,version:"5",username:$username,password:$password}'
     else
         jq -n --arg server "$server" --argjson port "$port" \
@@ -1597,7 +1599,7 @@ _landing_config() {
     fi
     
     read -p "  请选择落地节点编号: " choice
-    if ! [[ "$choice" =~ ^[1-9][0-9]*$ ]] || [ "$choice" -ge "$i" ]; then
+    if ! [[ "$choice" =~ ^[1-9][0-9]{0,8}$ ]] || [ "$choice" -ge "$i" ]; then
         _warn "无效选择。"; read -n 1 -s -r -p "按任意键返回..."
         return
     fi
@@ -1612,7 +1614,7 @@ _landing_config() {
     local token_addr="$server_ip"
     local use_auto_detect=false
     if [ -f "$MAIN_CLASH_YAML" ] && [ -f "$YQ_BINARY" ]; then
-        local detected_addr=$(${YQ_BINARY} eval '.proxies[] | select(.port == '${port}') | .server' "$MAIN_CLASH_YAML" 2>/dev/null | head -n 1)
+        local detected_addr=$(RELAY_LOOKUP_PORT="$port" ${YQ_BINARY} eval '.proxies[] | select(.port == (env(RELAY_LOOKUP_PORT) | tonumber)) | .server' "$MAIN_CLASH_YAML" 2>/dev/null | head -n 1)
         # SX修复: 过滤回环/本地地址 (argo 等本地隧道节点 server=127.0.0.1, 不能作为跨机落地地址)
         if [ -n "$detected_addr" ] && [ "$detected_addr" != "null" ] && ! [[ "$detected_addr" =~ ^(127\.|localhost|::1|0\.0\.0\.0) ]]; then
             token_addr="$detected_addr"
@@ -1650,7 +1652,7 @@ _landing_config() {
         _argo_path=$(printf '%s' "$_argo_meta" | jq -r '.path // empty')
         if [ -n "$_argo_domain" ] && [ -n "$_argo_uuid" ]; then
             [ -z "$_argo_path" ] && _argo_path="/"
-            outbound_json=$(jq -n --arg d "$_argo_domain" --arg u "$_argo_uuid" --arg p "$_argo_path" \
+            outbound_json=$(jq -n --arg d "$_argo_domain" --rawfile u <(printf '%s' "$_argo_uuid") --arg p "$_argo_path" \
                 '{"type":"vless","tag":"TEMP_TAG","server":$d,"server_port":443,"uuid":$u,"tls":{"enabled":true,"server_name":$d},"transport":{"type":"ws","path":$p,"headers":{"Host":$d},"early_data_header_name":"Sec-WebSocket-Protocol","max_early_data":2560}}')
             _info "检测到 Argo 隧道节点, 已使用公网入口: ${CYAN}${_argo_domain}:443${NC}"
         fi
@@ -1662,7 +1664,7 @@ _landing_config() {
             # [资源优化] 合并vless基础字段2次jq为1次
             local uuid flow
             IFS=$'\t' read -r uuid flow <<< "$(echo "$selected_node" | jq -r '[.users[0].uuid, (.users[0].flow // "")] | @tsv')"
-            outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --arg u "$uuid" --arg f "$flow" \
+            outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --rawfile u <(printf '%s' "$uuid") --arg f "$flow" \
                 '{"type":"vless","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"uuid":$u,"flow":$f}')
             
             # [资源优化] 合并TLS字段提取3次jq为1次
@@ -1717,13 +1719,13 @@ _landing_config() {
             # [修复] 放弃对密码字段使用 @tsv
             local method=$(echo "$selected_node" | jq -r '.method')
             local password=$(echo "$selected_node" | jq -r '.password')
-            outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --arg m "$method" --arg pw "$password" \
+            outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --arg m "$method" --rawfile pw <(printf '%s' "$password") \
                 '{"type":"shadowsocks","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"method":$m,"password":$pw}')
             ;;
             
         "trojan")
             local password=$(echo "$selected_node" | jq -r '.users[0].password')
-            outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --arg pw "$password" \
+            outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --rawfile pw <(printf '%s' "$password") \
                 '{"type":"trojan","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"password":$pw}')
             
             # [资源优化] 合并TLS字段提取2次jq为1次
@@ -1766,11 +1768,11 @@ _landing_config() {
             fi
             [ -z "$sni" ] || [ "$sni" == "null" ] && sni="www.kyoto-u.ac.jp"
 
-            outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --arg pw "$password" --arg sni "$sni" \
+            outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --rawfile pw <(printf '%s' "$password") --arg sni "$sni" \
                 '{"type":"hysteria2","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"password":$pw,"tls":{"enabled":true,"server_name":$sni,"insecure":true,"alpn":["h3"]}}')
             
             if [ -n "$obfs_type" ] && [ -n "$obfs_pw" ]; then
-                outbound_json=$(echo "$outbound_json" | jq --arg ot "$obfs_type" --arg op "$obfs_pw" '.obfs = {type:$ot, password:$op}')
+                outbound_json=$(echo "$outbound_json" | jq --arg ot "$obfs_type" --rawfile op <(printf '%s' "$obfs_pw") '.obfs = {type:$ot, password:$op}')
             fi
             ;;
 
@@ -1786,7 +1788,7 @@ _landing_config() {
             fi
             [ -z "$sni" ] || [ "$sni" == "null" ] && sni="www.kyoto-u.ac.jp"
 
-            outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --arg u "$uuid" --arg pw "$password" --arg sni "$sni" --arg cc "$cc" \
+            outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --rawfile u <(printf '%s' "$uuid") --rawfile pw <(printf '%s' "$password") --arg sni "$sni" --arg cc "$cc" \
                 '{"type":"tuic","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"uuid":$u,"password":$pw,"congestion_control":$cc,"tls":{"enabled":true,"server_name":$sni,"insecure":true,"alpn":["h3"]}}')
             ;;
 
@@ -1798,7 +1800,7 @@ _landing_config() {
                 sni=$(${YQ_BINARY} eval ".proxies[] | select(.port == $port) | .sni" "$MAIN_CLASH_YAML" 2>/dev/null | head -n 1)
             fi
             [ -z "$sni" ] || [ "$sni" == "null" ] && sni="www.kyoto-u.ac.jp"
-            outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --arg pw "$password" --arg sni "$sni" \
+            outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --rawfile pw <(printf '%s' "$password") --arg sni "$sni" \
                 '{"type":"anytls","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"password":$pw,"tls":{"enabled":true,"server_name":$sni,"insecure":true}}')
             ;;
 
@@ -1816,13 +1818,13 @@ _landing_config() {
             fi
             if [ "$ver" == "6" ]; then
                 [ -z "$mode" ] && mode="default"
-                outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --arg k "$psk" --arg m "$mode" \
+                outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --rawfile k <(printf '%s' "$psk") --arg m "$mode" \
                     '{"type":"snell","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"version":6,"psk":$k,"mode":$m}')
             elif [ -n "$obfs" ] && [ "$obfs" != "none" ] && [ "$obfs" != "null" ]; then
-                outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --arg k "$psk" --arg o "$obfs" \
+                outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --rawfile k <(printf '%s' "$psk") --arg o "$obfs" \
                     '{"type":"snell","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"version":4,"psk":$k,"obfs_mode":$o}')
             else
-                outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --arg k "$psk" \
+                outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --rawfile k <(printf '%s' "$psk") \
                     '{"type":"snell","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"version":4,"psk":$k}')
             fi
             ;;
@@ -2006,12 +2008,21 @@ _finalize_relay_setup() {
         _error "无法创建配置快照，已取消"
         sleep 2; return 1
     fi
-    if ! _atomic_modify_json "$CONFIG_FILE" '.outbounds = ((.outbounds // []) + ['"$outbound_json"'])'; then failed="true"; fi
+    # outbound_json 含节点密码: 走临时文件 --slurpfile, 不拼进 jq 程序也不进 argv
+    local ob_tmp=""
+    ob_tmp=$(_make_same_dir_tmp "$CONFIG_FILE") || failed="true"
+    if [ "$failed" != "true" ]; then
+        printf '%s' "$outbound_json" > "$ob_tmp" || failed="true"
+    fi
+    if [ "$failed" != "true" ]; then
+        _atomic_modify_json "$CONFIG_FILE" '.outbounds = ((.outbounds // []) + [$ob[0]])' --slurpfile ob "$ob_tmp" || failed="true"
+    fi
+    [ -n "$ob_tmp" ] && rm -f -- "$ob_tmp"
     local metadata
     metadata=$(jq -nc --arg t "$out_tag" --arg n "$node_name" --arg lt "$dest_type" --arg la "${dest_addr}:${dest_port}" \
         --arg c "$(date '+%Y-%m-%d %H:%M:%S')" '{node_name:$n,landing_type:$lt,landing_addr:$la,created_at:$c,relay_mode:"all"}')
     if [ "$failed" != "true" ]; then
-        _atomic_modify_json "$LINKS_FILE" '.["'"$out_tag"'"] = '"$metadata"'' || true
+        _atomic_modify_json "$LINKS_FILE" '.[$tag] = $meta' --arg tag "$out_tag" --argjson meta "$metadata" || failed="true"
     fi
     if [ "$failed" = "true" ] || ! _restart_checked; then
         _txn_restore_file "$txn_dir" relay "$CONFIG_FILE"
@@ -2105,12 +2116,12 @@ _relay_config() {
         _info "检测到旧版基础型 Token，正在转换..."
         if [ "$dest_type" == "vless" ]; then
             local uuid=$(echo "$decoded_json" | jq -r '.uuid')
-            outbound_json=$(jq -n --arg ip "$dest_addr" --arg p "$dest_port" --arg u "$uuid" \
+            outbound_json=$(jq -n --arg ip "$dest_addr" --arg p "$dest_port" --rawfile u <(printf '%s' "$uuid") \
                 '{"type":"vless","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"uuid":$u,"tls":{"enabled":false}}')
         elif [ "$dest_type" == "shadowsocks" ]; then
             local method=$(echo "$decoded_json" | jq -r '.method')
             local password=$(echo "$decoded_json" | jq -r '.password')
-            outbound_json=$(jq -n --arg ip "$dest_addr" --arg p "$dest_port" --arg m "$method" --arg pw "$password" \
+            outbound_json=$(jq -n --arg ip "$dest_addr" --arg p "$dest_port" --arg m "$method" --rawfile pw <(printf '%s' "$password") \
                 '{"type":"shadowsocks","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"method":$m,"password":$pw}')
         fi
     fi
@@ -2276,7 +2287,7 @@ _relay_bind_landing() {
     _flush_pending_stdin
     read -p "  选择中转入口 [1-$i] (0=返回): " epick
     if [[ "$epick" == "0" || -z "$epick" ]]; then return; fi
-    if ! [[ "$epick" =~ ^[1-9][0-9]*$ ]] || [ "$epick" -gt "$i" ]; then
+    if ! [[ "$epick" =~ ^[1-9][0-9]{0,8}$ ]] || [ "$epick" -gt "$i" ]; then
         _error "无效序号"; sleep 2; return
     fi
     local sel_in="${entries[$((epick-1))]}"
@@ -2299,7 +2310,7 @@ _relay_bind_landing() {
     if [[ "$sel" == "0" || -z "$sel" ]]; then return; fi
     local sel_outs="" n so
     for n in $sel; do
-        if ! [[ "$n" =~ ^[0-9]+$ ]] || [ "$n" -lt 1 ] || [ "$n" -gt "$j" ]; then
+        if ! [[ "$n" =~ ^[1-9][0-9]{0,8}$ ]] || [ "$n" -gt "$j" ]; then
             _error "无效序号: $n"; sleep 2; return
         fi
         so="${lands[$((n-1))]}"
@@ -2340,10 +2351,10 @@ _relay_bind_landing() {
         sleep 2; return 1
     fi
     local flt
-    flt='.route.rules = ([ (.route.rules // [])[] | select((((.inbound? // []) | if type == "array" then . else [.] end) | index("'"${sel_in}"'")) == null or (.action? // "") == "reject") ] + '"${sn_json}"' + '"${new_rules}"') | ([.route.rules[]? | .rule_set[]?] as $used | .route.rule_set = ((.route.rule_set // []) | map(select(.tag as $t | ($used | index($t)) != null)))) | .route.final = "direct"'
+    flt='.route.rules = ([ (.route.rules // [])[] | select((((.inbound? // []) | if type == "array" then . else [.] end) | index($sel_in)) == null or (.action? // "") == "reject") ] + $sn + $new) | ([.route.rules[]? | .rule_set[]?] as $used | .route.rule_set = ((.route.rule_set // []) | map(select(.tag as $t | ($used | index($t)) != null)))) | .route.final = "direct"'
     # SX: 绑定会把新规则追加到数组末尾 → 必须先规范化顺序, 否则 WARP 通配规则会排在落地前面
     flt="${flt} | ${RELAY_RULES_NORMALIZE_FLT}"
-    if ! _atomic_modify_json "$RELAY_CONFIG_FILE" "$flt"; then failed="true"; fi
+    if ! _atomic_modify_json "$RELAY_CONFIG_FILE" "$flt" --arg sel_in "$sel_in" --argjson sn "$sn_json" --argjson new "$new_rules"; then failed="true"; fi
     if [ "$failed" = "true" ] || ! _restart_checked; then
         _txn_restore_file "$txn_dir" relay "$RELAY_CONFIG_FILE"
         _manage_service restart >/dev/null 2>&1 || true
@@ -2381,7 +2392,7 @@ _relay_landing_rule() {
     _flush_pending_stdin
     read -p "  选择要设置规则的落地 [1-$i]: " pick
     if [[ "$pick" == "0" || -z "$pick" ]]; then return; fi
-    if ! [[ "$pick" =~ ^[1-9][0-9]*$ ]] || [ "$pick" -gt "$i" ]; then
+    if ! [[ "$pick" =~ ^[1-9][0-9]{0,8}$ ]] || [ "$pick" -gt "$i" ]; then
         _error "无效序号"; sleep 2; return
     fi
     IFS='|' read -r ot nn land mdisp <<< "${rows[$((pick-1))]}"
@@ -2409,7 +2420,7 @@ _relay_landing_rule() {
         *) _error "无效选择"; sleep 1; return ;;
     esac
 
-    local tags_csv="" rs_arr="" lmode_key=""
+    local tags_json="[]" rs_json="[]" lmode_key=""
     case "$mchoice" in
         1) 
             # 检查是否已有其他落地节点设置为全局兜底
@@ -2442,15 +2453,15 @@ _relay_landing_rule() {
             ;;
         2)
             lmode_key="ai-split"
-            tags_csv='"geosite-openai","geosite-google-gemini","geosite-anthropic"'
-            rs_arr='{type:"remote",tag:"geosite-openai",format:"binary",url:"https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-openai.srs",download_detour:"direct"},{type:"remote",tag:"geosite-google-gemini",format:"binary",url:"https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-google-gemini.srs",download_detour:"direct"},{type:"remote",tag:"geosite-anthropic",format:"binary",url:"https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-anthropic.srs",download_detour:"direct"}'
+            tags_json='["geosite-openai","geosite-google-gemini","geosite-anthropic"]'
+            rs_json='[{"type":"remote","tag":"geosite-openai","format":"binary","url":"https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-openai.srs","download_detour":"direct"},{"type":"remote","tag":"geosite-google-gemini","format":"binary","url":"https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-google-gemini.srs","download_detour":"direct"},{"type":"remote","tag":"geosite-anthropic","format":"binary","url":"https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-anthropic.srs","download_detour":"direct"}]'
             ;;
         3)
             lmode_key="custom-split"
             local _default_rs="https://raw.githubusercontent.com/XIEBROxzz/sx-cf-lite/main/rules/landing.json"
             echo -e "  ${CYAN}回车 = 仓库默认 rules/landing.json (YT Music + Gemini + 谷歌Play)${NC}"
             _warn "需解锁剩余 AI (OpenAI/Claude/Grok 等) 的落地, 请改用 rules/landing-v2.json。同入口多落地时按需各用一份, 避免同一域名撞车。"
-            local custom_rs_urls _u _t _fmt _first=true
+            local custom_rs_urls _u _t _fmt
             read -p "  规则集 .srs/.json 直链 URL (多个用空格分隔): " custom_rs_urls
             custom_rs_urls=$(printf '%s' "$custom_rs_urls" | xargs)
             [ -z "$custom_rs_urls" ] && custom_rs_urls="$_default_rs"
@@ -2462,28 +2473,27 @@ _relay_landing_rule() {
                 _t=$(basename "$_u" | sed -E 's/\.(srs|json)$//')
                 [ -z "$_t" ] && continue
                 _fmt="binary"; [[ "$_u" == *.json ]] && _fmt="source"
-                [ "$_first" = true ] && _first=false || rs_arr="${rs_arr},"
-                rs_arr="${rs_arr}{type:\"remote\",tag:\"${_t}\",format:\"${_fmt}\",url:\"${_u}\",download_detour:\"direct\"}"
-                tags_csv="${tags_csv:+$tags_csv,}\"${_t}\""
+                rs_json=$(printf '%s' "$rs_json" | jq -c --arg t "$_t" --arg fmt "$_fmt" --arg url "$_u" '. + [{type:"remote",tag:$t,format:$fmt,url:$url,download_detour:"direct"}]')
+                tags_json=$(printf '%s' "$tags_json" | jq -c --arg t "$_t" '. + [$t]')
             done
-            if [ -z "$rs_arr" ]; then
+            if [ "$rs_json" = "[]" ]; then
                 _error "无有效 URL (须为 http(s):// 开头、.srs/.json 结尾)。"
                 sleep 2
                 return 1
             fi
-            lmode_key=$(printf '%s' "$tags_csv" | tr -d '"')
+            lmode_key=$(printf '%s' "$tags_json" | jq -r 'join(",")')
             ;;
     esac
 
     # 组装 filter: (sniff插入) → 改规则 → 定义并集清理/注入 → (分流模式下重排序)
     local need_sniff="false"
-    local has_sniff="" ridx="" sniff_part="" rule_part="" prune_part="" reorder_part=""
+    local has_sniff="" ridx="" sniff_part="" rule_part="" prune_part="" reorder_part="" sn_json="[]"
     if [ "$mchoice" == "1" ]; then
-        rule_part='.route.rules |= map(if ((.outbound? // "") == "'"${ot}"'") then del(.rule_set) else . end)'
+        rule_part='.route.rules |= map(if ((.outbound? // "") == $ot) then del(.rule_set) else . end)'
         prune_part=' | ([.route.rules[]? | .rule_set[]?] as $used | .route.rule_set = ((.route.rule_set // []) | map(select(.tag as $t | ($used | index($t)) != null))))'
     else
-        rule_part='.route.rules |= map(if ((.outbound? // "") == "'"${ot}"'") then .rule_set = ['"$tags_csv"'] else . end)'
-        prune_part=' | (['"$tags_csv"'] as $new | ([.route.rules[]? | .rule_set[]?] as $used | .route.rule_set = (((.route.rule_set // []) | map(select(.tag as $t | (($used | index($t)) != null) and (($new | index($t)) == null)))) + ['"$rs_arr"'])))'
+        rule_part='.route.rules |= map(if ((.outbound? // "") == $ot) then .rule_set = $tags else . end)'
+        prune_part=' | ($tags as $new | ([.route.rules[]? | .rule_set[]?] as $used | .route.rule_set = (((.route.rule_set // []) | map(select(.tag as $t | (($used | index($t)) != null) and (($new | index($t)) == null)))) + $rs)))'
         reorder_part=' | .route.rules |= (to_entries | map({v: .value, k: .key, p: (if (.value.action? == "sniff") then 0 elif (((.value.rule_set? // []) | length) > 0) then 1 elif (.value.inbound? != null) then 2 else 3 end)}) | sort_by([.p, .k]) | map(.v))'
         # 域名规则需要 sniff —— 确保该入口存在 sniff action 规则 (插在本落地规则之前)
         has_sniff=$(jq -r --arg t "$in_tag" '[.route.rules[]? | select((.action? == "sniff") and (((.inbound? // []) | index($t)) != null))] | length' "$RELAY_CONFIG_FILE" 2>/dev/null)
@@ -2491,9 +2501,8 @@ _relay_landing_rule() {
             ridx=$(jq -r --arg ot "$ot" '([.route.rules[]? | ((.outbound? // "") == $ot)] | index(true)) // -1' "$RELAY_CONFIG_FILE" 2>/dev/null)
             if [ "$ridx" != "-1" ]; then
                 need_sniff="true"
-                local sn_json
                 sn_json=$(jq -nc --arg t "$in_tag" '[{inbound:[$t],action:"sniff"}]')
-                sniff_part=".route.rules = ((.route.rules[0:${ridx}]) + ${sn_json} + (.route.rules[${ridx}:])) | "
+                sniff_part='.route.rules = ((.route.rules[0:$ridx]) + $sn + (.route.rules[$ridx:])) | '
             fi
         fi
     fi
@@ -2511,9 +2520,9 @@ _relay_landing_rule() {
     local flt="${sniff_part}${rule_part}${prune_part}${reorder_part}"
     # SX: 落地规则改动后统一规范化顺序, 并给"仅分流"的入口补直连兜底 (有 WARP 时)
     flt="${flt} | ${RELAY_RULES_NORMALIZE_FLT}"
-    if ! _atomic_modify_json "$RELAY_CONFIG_FILE" "$flt"; then failed="true"; fi
+    if ! _atomic_modify_json "$RELAY_CONFIG_FILE" "$flt" --arg ot "$ot" --argjson tags "$tags_json" --argjson rs "$rs_json" --argjson sn "$sn_json" --argjson ridx "${ridx:-0}"; then failed="true"; fi
     if [ "$failed" != "true" ] && [ -s "$LINKS_FILE" ]; then
-        _atomic_modify_json "$LINKS_FILE" '.["'"$ot"'"] = ((.["'"$ot"'"] // {}) | .relay_mode = "'"$lmode_key"'")' || true
+        _atomic_modify_json "$LINKS_FILE" '.[$ot] = ((.[$ot] // {}) | .relay_mode = $mode)' --arg ot "$ot" --arg mode "$lmode_key" || failed="true"
     fi
     if [ "$failed" = "true" ] || ! _restart_checked; then
         _txn_restore_file "$txn_dir" relay "$RELAY_CONFIG_FILE"
@@ -2598,13 +2607,13 @@ _clear_all_relays() {
         local clear_filter
         # SX: 末尾补 rule_set 定义清理 —— 只留仍被规则的 rule_set 引用的定义 (WARP 接管规则还在, 其定义保留);
         #     旧版只删 rules 不删定义, [8] 清空后 relay.json 里会残留 geosite-*/.srs 定义 (与 [5] 单删不一致)
-        clear_filter="$relay_tags as \$relay_in | [.route.rules[]? | select(((.outbound? // \"\") | startswith(\"relay-out-\"))) | .outbound] as \$relay_out | .inbounds = [(.inbounds // [])[] | select((.tag as \$tag | (\$relay_in | index(\$tag))) == null)] | .outbounds = [(.outbounds // [])[] | select((.tag as \$tag | (\$relay_out | index(\$tag))) == null and ((.tag? // \"\") | startswith(\"relay-out-\") | not))] | .route.rules = [(.route.rules // [])[] | select((.inbound as \$tag | (\$relay_in | index(\$tag))) == null and (((.outbound? // \"\") | startswith(\"relay-out-\")) | not))] | ([.route.rules[]? | .rule_set[]?] as \$used | if ((.route.rule_set? // []) | length) > 0 then .route.rule_set = ((.route.rule_set // []) | map(select(.tag as \$t | (\$used | index(\$t)) != null))) else . end)"
+        clear_filter='[.route.rules[]? | select(((.outbound? // "") | startswith("relay-out-"))) | .outbound] as $relay_out | .inbounds = [(.inbounds // [])[] | select((.tag as $tag | ($relay_in | index($tag))) == null)] | .outbounds = [(.outbounds // [])[] | select((.tag as $tag | ($relay_out | index($tag))) == null and ((.tag? // "") | startswith("relay-out-") | not))] | .route.rules = [(.route.rules // [])[] | select((.inbound as $tag | ($relay_in | index($tag))) == null and (((.outbound? // "") | startswith("relay-out-")) | not))] | ([.route.rules[]? | .rule_set[]?] as $used | if ((.route.rule_set? // []) | length) > 0 then .route.rule_set = ((.route.rule_set // []) | map(select(.tag as $t | ($used | index($t)) != null))) else . end)'
         # SX: _atomic_modify_json 对不存在的文件直接返回 1 —— 全新机器上没有 relay.json,
         #     不能把"本来就空"判成"清空失败"。改为: 有文件才改。
         #     注意只有 relay.json 被改写才需要重启校验 (links 单独写不需要, 否则空状态会因
         #     _check_combined_config 找不到 relay.json 而误报清空失败)。
         if [ -f "$CONFIG_FILE" ]; then
-            if _atomic_modify_json "$CONFIG_FILE" "$clear_filter"; then _mutated="true"; else failed="true"; fi
+            if _atomic_modify_json "$CONFIG_FILE" "$clear_filter" --argjson relay_in "$relay_tags"; then _mutated="true"; else failed="true"; fi
         fi
         if [ -f "$LINKS_FILE" ]; then
             _atomic_modify_json "$LINKS_FILE" '{}' || failed="true"
@@ -2729,7 +2738,7 @@ _delete_forward() {
     echo ""
     read -p "  请输入要解除对接的入口序号 [1-$i]: " choice
     if [[ "$choice" == "0" || -z "$choice" ]]; then return; fi
-    if ! [[ "$choice" =~ ^[1-9][0-9]*$ ]] || [ "$choice" -gt "$i" ]; then
+    if ! [[ "$choice" =~ ^[1-9][0-9]{0,8}$ ]] || [ "$choice" -gt "$i" ]; then
         _error "无效序号"
         sleep 2
         return
@@ -2747,8 +2756,8 @@ _delete_forward() {
         sleep 2; return 1
     fi
     local flt
-    flt='.route.rules = ([ (.route.rules // [])[] | select((((.inbound? // []) | if type == "array" then . else [.] end) | index("'"${sel_in}"'")) == null) ]) | ([.route.rules[]? | .rule_set[]?] as $used | .route.rule_set = ((.route.rule_set // []) | map(select(.tag as $t | ($used | index($t)) != null))))'
-    if ! _atomic_modify_json "$CONFIG_FILE" "$flt"; then failed="true"; fi
+    flt='.route.rules = ([ (.route.rules // [])[] | select((((.inbound? // []) | if type == "array" then . else [.] end) | index($sel_in)) == null) ]) | ([.route.rules[]? | .rule_set[]?] as $used | .route.rule_set = ((.route.rule_set // []) | map(select(.tag as $t | ($used | index($t)) != null))))'
+    if ! _atomic_modify_json "$CONFIG_FILE" "$flt" --arg sel_in "$sel_in"; then failed="true"; fi
     if [ "$failed" = "true" ] || ! _restart_checked; then
         _txn_restore_file "$txn_dir" relay "$CONFIG_FILE"
         _manage_service restart >/dev/null 2>&1 || true
@@ -2789,7 +2798,7 @@ _modify_relay_port() {
     
     echo ""
     read -p "  请输入要修改端口的序号: " choice
-    if ! [[ "$choice" =~ ^[1-9][0-9]*$ ]] || [ "$choice" -ge "$i" ]; then return; fi
+    if ! [[ "$choice" =~ ^[1-9][0-9]{0,8}$ ]] || [ "$choice" -ge "$i" ]; then return; fi
     
     local selected_rule=${rule_list[$((choice-1))]}
     local in_tag=$(echo "$selected_rule" | jq -r '.inbound | if type == "array" then .[0] else . end')
@@ -2801,9 +2810,10 @@ _modify_relay_port() {
     
     while true; do
         read -p "  请输入新的端口号: " new_port
-        if [[ ! "$new_port" =~ ^[0-9]+$ ]] || [ "$new_port" -lt 1 ] || [ "$new_port" -gt 65535 ]; then
+        if [[ ! "$new_port" =~ ^[0-9]{1,5}$ ]] || [ "$((10#$new_port))" -lt 1 ] || [ "$((10#$new_port))" -gt 65535 ]; then
              _error "无效端口"; continue
         fi
+        new_port=$((10#$new_port))
         
         if _network_port_conflict "$new_port" "$listen_network" "$in_tag"; then
              _error "${listen_network^^} 端口 $new_port 已被系统或已有配置占用，请重试！"
@@ -2855,7 +2865,7 @@ _modify_relay_port() {
         _error "提交前发现 ${listen_network^^} 端口 ${new_port} 已被占用"
     fi
     if [ "$failed" != "true" ]; then
-        _atomic_modify_json "$CONFIG_FILE" "(.inbounds[] | select(.tag == \"$in_tag\") | .listen_port) = ($new_port|tonumber)" || failed="true"
+        _atomic_modify_json "$CONFIG_FILE" '(.inbounds[] | select(.tag == $tag) | .listen_port) = $port' --arg tag "$in_tag" --argjson port "$new_port" || failed="true"
     fi
     if [ "$failed" != "true" ] && [ -f "$LINKS_FILE" ]; then
         tmp=$(_make_same_dir_tmp "$LINKS_FILE") || failed="true"
@@ -2936,7 +2946,7 @@ _delete_landing() {
     echo ""
     read -p "  请输入要删除的落地序号 [1-$i]: " choice
     if [[ "$choice" == "0" || -z "$choice" ]]; then return; fi
-    if ! [[ "$choice" =~ ^[1-9][0-9]*$ ]] || [ "$choice" -gt "$i" ]; then
+    if ! [[ "$choice" =~ ^[1-9][0-9]{0,8}$ ]] || [ "$choice" -gt "$i" ]; then
         _error "无效序号"
         sleep 2
         return
@@ -2978,7 +2988,9 @@ _delete_landing() {
         return 1
     fi
     # SX: 配置被服务接受后才删元数据 —— 旧版先删 links 再校验, 一旦回滚, 名字/地址就丢了
-    [ -f "$LINKS_FILE" ] && _atomic_modify_json "$LINKS_FILE" 'del(.[$ot])' --arg ot "$ot" >/dev/null 2>&1
+    if [ -f "$LINKS_FILE" ] && ! _atomic_modify_json "$LINKS_FILE" 'del(.[$ot])' --arg ot "$ot" >/dev/null 2>&1; then
+        _warn "落地已删除, 但元数据清理失败: $LINKS_FILE"
+    fi
     _txn_cleanup "$txn_dir"
     _state_lock_release
     _log_operation "DELETE_LANDING" "Out: $ot (${nn})"
@@ -3408,10 +3420,9 @@ _pf_apply_singbox_rules() {
     [ ! -f "$RELAY_CONFIG_FILE" ] && _atomic_write_json "$RELAY_CONFIG_FILE" '{"inbounds":[],"outbounds":[],"route":{"rules":[]}}'
 
     if [ "$action" == "delete" ]; then
-        local del_filter="del(.inbounds[] | select(.tag == \"$in_tag\"))"
-        del_filter="${del_filter} | del(.outbounds[] | select(.tag == \"$out_tag\"))"
-        del_filter="${del_filter} | .route.rules = [.route.rules[] | select(.inbound != \"$in_tag\")]"
-        _atomic_modify_json "$RELAY_CONFIG_FILE" "$del_filter"
+        _atomic_modify_json "$RELAY_CONFIG_FILE" \
+            'del(.inbounds[] | select(.tag == $in_tag)) | del(.outbounds[] | select(.tag == $out_tag)) | .route.rules = [(.route.rules // [])[] | select(.inbound != $in_tag)]' \
+            --arg in_tag "$in_tag" --arg out_tag "$out_tag"
         return $?
     fi
 
@@ -3422,12 +3433,10 @@ _pf_apply_singbox_rules() {
     local rule_json
     rule_json=$(_pf_build_rule_json "$in_tag" "$out_tag" "$target_addr" "$target_port" "$network")
 
-    local combined_filter=".inbounds += [$inbound_json] | .outbounds += [$outbound_json]"
-    if ! jq -e '.route' "$RELAY_CONFIG_FILE" >/dev/null 2>&1; then
-        combined_filter="${combined_filter} | . + {\"route\":{\"rules\":[]}}"
-    fi
-    combined_filter="${combined_filter} | .route.rules += [$rule_json]"
-    _atomic_modify_json "$RELAY_CONFIG_FILE" "$combined_filter"
+    [ -n "$inbound_json" ] && [ -n "$outbound_json" ] && [ -n "$rule_json" ] || return 1
+    _atomic_modify_json "$RELAY_CONFIG_FILE" \
+        '.inbounds = ((.inbounds // []) + [$inb]) | .outbounds = ((.outbounds // []) + [$outb]) | .route = (.route // {"rules":[]}) | .route.rules = ((.route.rules // []) + [$rule])' \
+        --argjson inb "$inbound_json" --argjson outb "$outbound_json" --argjson rule "$rule_json"
 }
 
 _pf_store_metadata() {
@@ -3509,11 +3518,12 @@ _pf_add() {
     local listen_port
     while true; do
         read -p "  请输入本机监听端口: " listen_port
-        if [[ ! "$listen_port" =~ ^[0-9]+$ ]] || [ "$listen_port" -lt 1 ] || [ "$listen_port" -gt 65535 ]; then
+        if [[ ! "$listen_port" =~ ^[0-9]{1,5}$ ]] || [ "$((10#$listen_port))" -lt 1 ] || [ "$((10#$listen_port))" -gt 65535 ]; then
             _error "无效端口，请输入 1-65535 之间的数字"
             continue
         fi
-        if jq -e ".\"$listen_port\"" "$PF_METADATA_FILE" >/dev/null 2>&1; then
+        listen_port=$((10#$listen_port))
+        if jq -e --arg p "$listen_port" 'has($p)' "$PF_METADATA_FILE" >/dev/null 2>&1; then
             _error "端口 $listen_port 已存在转发规则，请换一个"
             continue
         fi
@@ -3528,9 +3538,10 @@ _pf_add() {
 
     local target_port
     read -p "  请输入目标端口: " target_port
-    if [[ ! "$target_port" =~ ^[0-9]+$ ]] || [ "$target_port" -lt 1 ] || [ "$target_port" -gt 65535 ]; then
+    if [[ ! "$target_port" =~ ^[0-9]{1,5}$ ]] || [ "$((10#$target_port))" -lt 1 ] || [ "$((10#$target_port))" -gt 65535 ]; then
         _error "无效端口"; read -p "  按回车继续..."; return
     fi
+    target_port=$((10#$target_port))
 
     echo ""
     local proto_choice
@@ -3686,19 +3697,19 @@ _pf_delete() {
 
     echo ""
     read -p "  请输入要删除的序号 (0 取消): " sel
-    if [[ ! "$sel" =~ ^[0-9]+$ ]] || [ "$sel" -lt 1 ] || [ "$sel" -gt "${#ports[@]}" ]; then
+    if [[ ! "$sel" =~ ^[1-9][0-9]{0,8}$ ]] || [ "$sel" -gt "${#ports[@]}" ]; then
         [ "$sel" != "0" ] && _error "无效选择"
         sleep 2   # SX: 报错停留, 免被菜单 clear 瞬间擦掉
         return
     fi
 
     local selected_port="${ports[$((sel-1))]}"
-    local sel_engine=$(jq -r ".\"$selected_port\".engine" "$PF_METADATA_FILE")
-    local sel_addr=$(jq -r ".\"$selected_port\".target_addr" "$PF_METADATA_FILE")
-    local sel_tport=$(jq -r ".\"$selected_port\".target_port" "$PF_METADATA_FILE")
-    local sel_net=$(jq -r ".\"$selected_port\".network" "$PF_METADATA_FILE")
-    local sel_resolved=$(jq -r ".\"$selected_port\".resolved_ip // empty" "$PF_METADATA_FILE")
-    local sel_family=$(jq -r ".\"$selected_port\".target_family // empty" "$PF_METADATA_FILE")
+    local sel_engine=$(jq -r --arg p "$selected_port" '.[$p].engine' "$PF_METADATA_FILE")
+    local sel_addr=$(jq -r --arg p "$selected_port" '.[$p].target_addr' "$PF_METADATA_FILE")
+    local sel_tport=$(jq -r --arg p "$selected_port" '.[$p].target_port' "$PF_METADATA_FILE")
+    local sel_net=$(jq -r --arg p "$selected_port" '.[$p].network' "$PF_METADATA_FILE")
+    local sel_resolved=$(jq -r --arg p "$selected_port" '.[$p].resolved_ip // empty' "$PF_METADATA_FILE")
+    local sel_family=$(jq -r --arg p "$selected_port" '.[$p].target_family // empty' "$PF_METADATA_FILE")
     local del_dest="${sel_resolved:-$sel_addr}"
     [ -z "$sel_family" ] && sel_family=$(_pf_guess_target_family "$del_dest")
 
@@ -3767,18 +3778,18 @@ _pf_modify() {
 
     echo ""
     read -p "  请输入要修改的序号 (0 取消): " sel
-    if [[ ! "$sel" =~ ^[0-9]+$ ]] || [ "$sel" -lt 1 ] || [ "$sel" -gt "${#ports[@]}" ]; then
+    if [[ ! "$sel" =~ ^[1-9][0-9]{0,8}$ ]] || [ "$sel" -gt "${#ports[@]}" ]; then
         [ "$sel" != "0" ] && _error "无效选择"
         sleep 2   # SX: 报错停留, 免被菜单 clear 瞬间擦掉
         return
     fi
 
     local selected_port="${ports[$((sel-1))]}"
-    local old_engine=$(jq -r ".\"$selected_port\".engine" "$PF_METADATA_FILE")
-    local old_name=$(jq -r ".\"$selected_port\".name" "$PF_METADATA_FILE")
-    local old_addr=$(jq -r ".\"$selected_port\".target_addr" "$PF_METADATA_FILE")
-    local old_tport=$(jq -r ".\"$selected_port\".target_port" "$PF_METADATA_FILE")
-    local old_net=$(jq -r ".\"$selected_port\".network" "$PF_METADATA_FILE")
+    local old_engine=$(jq -r --arg p "$selected_port" '.[$p].engine' "$PF_METADATA_FILE")
+    local old_name=$(jq -r --arg p "$selected_port" '.[$p].name' "$PF_METADATA_FILE")
+    local old_addr=$(jq -r --arg p "$selected_port" '.[$p].target_addr' "$PF_METADATA_FILE")
+    local old_tport=$(jq -r --arg p "$selected_port" '.[$p].target_port' "$PF_METADATA_FILE")
+    local old_net=$(jq -r --arg p "$selected_port" '.[$p].network' "$PF_METADATA_FILE")
 
     echo ""
     echo -e "  当前规则: 【${old_name}】:${CYAN}${selected_port}${NC} -> ${CYAN}${old_addr}:${old_tport}${NC}"
@@ -3795,8 +3806,10 @@ _pf_modify() {
 
     read -p "  新目标端口 (回车保持 ${old_tport}): " new_tport
     if [ -n "$new_tport" ]; then
-        if [[ ! "$new_tport" =~ ^[0-9]+$ ]] || [ "$new_tport" -lt 1 ] || [ "$new_tport" -gt 65535 ]; then
+        if [[ ! "$new_tport" =~ ^[0-9]{1,5}$ ]] || [ "$((10#$new_tport))" -lt 1 ] || [ "$((10#$new_tport))" -gt 65535 ]; then
             _error "无效端口，保持原值"; new_tport="$old_tport"
+        else
+            new_tport=$((10#$new_tport))
         fi
     else
         new_tport="$old_tport"
@@ -3834,9 +3847,9 @@ _pf_modify() {
         fi
     fi
 
-    local old_resolved=$(jq -r ".\"$selected_port\".resolved_ip // empty" "$PF_METADATA_FILE")
+    local old_resolved=$(jq -r --arg p "$selected_port" '.[$p].resolved_ip // empty' "$PF_METADATA_FILE")
     local old_del_dest="${old_resolved:-$old_addr}"
-    local old_family=$(jq -r ".\"$selected_port\".target_family // empty" "$PF_METADATA_FILE")
+    local old_family=$(jq -r --arg p "$selected_port" '.[$p].target_family // empty' "$PF_METADATA_FILE")
     [ -z "$old_family" ] && old_family=$(_pf_guess_target_family "$old_del_dest")
 
     local delete_ok="true"
@@ -4111,21 +4124,21 @@ _pf_switch_engine() {
 
     echo ""
     read -p "  请输入要切换引擎的规则序号 (0 取消): " sel
-    if [[ ! "$sel" =~ ^[0-9]+$ ]] || [ "$sel" -lt 1 ] || [ "$sel" -gt "${#ports[@]}" ]; then
+    if [[ ! "$sel" =~ ^[1-9][0-9]{0,8}$ ]] || [ "$sel" -gt "${#ports[@]}" ]; then
         [ "$sel" != "0" ] && _error "无效选择"
         sleep 2   # SX: 报错停留, 免被菜单 clear 瞬间擦掉
         return
     fi
 
     local selected_port="${ports[$((sel-1))]}"
-    local cur_engine=$(jq -r ".\"$selected_port\".engine" "$PF_METADATA_FILE")
-    local cur_name=$(jq -r ".\"$selected_port\".name" "$PF_METADATA_FILE")
-    local cur_addr=$(jq -r ".\"$selected_port\".target_addr" "$PF_METADATA_FILE")
-    local cur_tport=$(jq -r ".\"$selected_port\".target_port" "$PF_METADATA_FILE")
-    local cur_net=$(jq -r ".\"$selected_port\".network" "$PF_METADATA_FILE")
-    local cur_net_display=$(jq -r ".\"$selected_port\".network_display" "$PF_METADATA_FILE")
-    local cur_resolved=$(jq -r ".\"$selected_port\".resolved_ip // empty" "$PF_METADATA_FILE")
-    local cur_family=$(jq -r ".\"$selected_port\".target_family // empty" "$PF_METADATA_FILE")
+    local cur_engine=$(jq -r --arg p "$selected_port" '.[$p].engine' "$PF_METADATA_FILE")
+    local cur_name=$(jq -r --arg p "$selected_port" '.[$p].name' "$PF_METADATA_FILE")
+    local cur_addr=$(jq -r --arg p "$selected_port" '.[$p].target_addr' "$PF_METADATA_FILE")
+    local cur_tport=$(jq -r --arg p "$selected_port" '.[$p].target_port' "$PF_METADATA_FILE")
+    local cur_net=$(jq -r --arg p "$selected_port" '.[$p].network' "$PF_METADATA_FILE")
+    local cur_net_display=$(jq -r --arg p "$selected_port" '.[$p].network_display' "$PF_METADATA_FILE")
+    local cur_resolved=$(jq -r --arg p "$selected_port" '.[$p].resolved_ip // empty' "$PF_METADATA_FILE")
+    local cur_family=$(jq -r --arg p "$selected_port" '.[$p].target_family // empty' "$PF_METADATA_FILE")
     local cur_del_dest="${cur_resolved:-$cur_addr}"
 
     echo ""
@@ -4334,8 +4347,8 @@ _warp_register() {
     [[ "$rarr" =~ ^[0-9]+(,[0-9]+){0,3}$ ]] || rarr="0,0,0"
     local _wst
     _wst=$(_warp_state_file)
-    if ! jq -n --arg at "$(date '+%F %T')" --arg id "$accid" --arg token "$token" \
-        --arg priv "$WARP_PRIV" --arg pk "$pk" --arg cid "$cid" \
+    if ! jq -n --arg at "$(date '+%F %T')" --arg id "$accid" --rawfile token <(printf '%s' "$token") \
+        --rawfile priv <(printf '%s' "$WARP_PRIV") --arg pk "$pk" --arg cid "$cid" \
         --arg v4 "$v4" --arg v6 "$v6" --argjson resv "[${rarr:-0,0,0}]" \
         '{registered_at:$at,account_id:$id,token:$token,private_key:$priv,peer_public_key:$pk,client_id:$cid,address_v4:$v4,address_v6:$v6,reserved:$resv}' > "$_wst" 2>/dev/null; then
         _error "无法写入 WARP 状态文件: $_wst"
@@ -4376,7 +4389,7 @@ _warp_ensure_base() {
     local desired_final="${1:-direct}"
     [ -f "$RELAY_CONFIG_FILE" ] || echo '{"inbounds":[],"outbounds":[],"route":{"rules":[]}}' > "$RELAY_CONFIG_FILE"
     _atomic_modify_json "$RELAY_CONFIG_FILE" \
-        ".route = (.route // {\"rules\":[]}) | .route.final = \"${desired_final}\""
+        '.route = (.route // {"rules":[]}) | .route.final = $final' --arg final "$desired_final"
 }
 
 # SX: WARP 规则接管 —— 状态摘要 (IPv4/IPv6/AI/自定义)
@@ -4495,6 +4508,13 @@ _warp_apply_takeover() {
         return 1
     fi
     ep_json=$(_warp_endpoint_json) || { _error "WARP 状态文件损坏, 请选 [1] 重新注册。"; sleep 2; return 1; }
+    # rs_arr/new_rules 一律 JSON 数组文本, 后面用 --argjson 传, 不拼进 jq 程序
+    [ -n "$rs_arr" ] || rs_arr="[]"
+    [ -n "${new_rules:-}" ] || new_rules="[]"
+    if ! printf '%s' "$rs_arr" | jq -e 'type == "array"' >/dev/null 2>&1 \
+        || ! printf '%s' "$new_rules" | jq -e 'type == "array"' >/dev/null 2>&1; then
+        _error "内部错误: WARP 规则/规则集不是 JSON 数组。"; sleep 2; return 1
+    fi
     [ -s "$CONFIG_FILE" ] || { _error "主配置缺失: $CONFIG_FILE"; sleep 2; return 1; }
 
     # 提取当前接管引用的 rule_set tags (在改 relay.json 之前, 用于 config.json 定义清理)
@@ -4516,7 +4536,7 @@ _warp_apply_takeover() {
     local relay_used
     relay_used=$(jq -r '[(.route.rules[]? | select((.outbound? // "") != "warp-out") | .rule_set[]?)] | unique | join(" ")' "$RELAY_CONFIG_FILE" 2>/dev/null)
     local new_tags=""
-    [ -n "$rs_arr" ] && new_tags=$(printf '%s' "$rs_arr" | grep -o 'tag:"[^"]*"' | sed 's/tag:"//;s/"$//' | tr '\n' ' ')
+    [ "$rs_arr" != "[]" ] && new_tags=$(printf '%s' "$rs_arr" | jq -r '[.[].tag // empty] | join(" ")')
     local _t
     if [ -n "$new_tags" ]; then
         # 冲突组: config.json 或 relay 自身(非 WARP)已引用 → 改名错开
@@ -4526,10 +4546,10 @@ _warp_apply_takeover() {
         inject_rs="$rs_arr"
         if [ -n "$conflict" ]; then
             local conflict_json
-            for _t in $conflict; do
-                inject_rs=$(printf '%s' "$inject_rs" | sed "s/tag:\"${_t}\"/tag:\"warp-${_t}\"/g")
-            done
-            conflict_json=$(printf '%s' "$conflict" | tr ' ' '\n' | sed 's/^/"/;s/$/"/' | paste -sd, - | sed 's/^/[/;s/$/]/')
+            conflict_json=$(jq -nc --arg s "$conflict" '$s | split(" ") | map(select(length > 0))')
+            inject_rs=$(printf '%s' "$inject_rs" | jq -c --argjson d "$conflict_json" \
+                'map(if (.tag as $t | $d | index($t)) != null then .tag = "warp-\(.tag)" else . end)') \
+                || { _error "rule_set 冲突改名失败。"; sleep 2; return 1; }
             inject_rules=$(printf '%s' "$inject_rules" | jq --argjson d "$conflict_json" \
                 'map(.rule_set = ((.rule_set // []) | map(if . as $x | $d | index($x) != null then "warp-\(.)" else . end)))' 2>/dev/null) \
                 || { _error "rule_set 冲突改名失败。"; sleep 2; return 1; }
@@ -4563,16 +4583,18 @@ _warp_apply_takeover() {
     # rules 槽只动精准规则, 不碰 ip 槽的 catch-all 与 ip_version 资产。
     local rules_flt
     case "$slot" in
-        ip4)    rules_flt='.route.rules = ((.route.rules // []) | map(select((.outbound? == "warp-out" and .ip_version? == 4) | not) | select((.outbound? == "warp-out" and .domain_regex? == [".*"]) | not))) + '"${inject_rules}" ;;
-        ip6)    rules_flt='.route.rules = ((.route.rules // []) | map(select((.outbound? == "warp-out" and .ip_version? == 6) | not) | select((.outbound? == "warp-out" and .domain_regex? == [".*"]) | not))) + '"${inject_rules}" ;;
-        rules)  rules_flt='.route.rules = ((.route.rules // []) | map(select((.outbound? == "warp-out" and .ip_version? == null and ((.domain_regex? == [".*"]) | not)) | not))) + '"${inject_rules}" ;;
+        ip4)    rules_flt='.route.rules = ((.route.rules // []) | map(select((.outbound? == "warp-out" and .ip_version? == 4) | not) | select((.outbound? == "warp-out" and .domain_regex? == [".*"]) | not))) + $inject_rules' ;;
+        ip6)    rules_flt='.route.rules = ((.route.rules // []) | map(select((.outbound? == "warp-out" and .ip_version? == 6) | not) | select((.outbound? == "warp-out" and .domain_regex? == [".*"]) | not))) + $inject_rules' ;;
+        rules)  rules_flt='.route.rules = ((.route.rules // []) | map(select((.outbound? == "warp-out" and .ip_version? == null and ((.domain_regex? == [".*"]) | not)) | not))) + $inject_rules' ;;
         clear)  rules_flt='.route.rules = ((.route.rules // []) | map(select(.outbound? == "warp-out" | not)))' ;;
         *) _error "内部错误: 未知槽位 $slot"; return 1 ;;
     esac
 
     local bak_r="${RELAY_CONFIG_FILE}.warpbak" bak_c="${CONFIG_FILE}.warpbak"
-    cp -f "$RELAY_CONFIG_FILE" "$bak_r" 2>/dev/null || true
-    cp -f "$CONFIG_FILE" "$bak_c" 2>/dev/null || true
+    if ! cp -f "$RELAY_CONFIG_FILE" "$bak_r" 2>/dev/null || ! cp -f "$CONFIG_FILE" "$bak_c" 2>/dev/null; then
+        _error "WARP 配置备份失败, 已取消 (不拿陈旧备份冒充回滚点)。"
+        sleep 2; return 1
+    fi
 
     # rule_set 定义必须与引用它的规则同文件 —— sing-box 多配置合并时 route 域
     # 不跨文件解析, 定义放 config.json + 规则放 relay.json 时 `sing-box check` 组合校验
@@ -4589,29 +4611,36 @@ _warp_apply_takeover() {
             _rm_items="${_rm_items}${_t2} "
         done
         if [ -n "$_rm_items" ]; then
-            rm_list=$(printf '%s' "$_rm_items" | tr ' ' '\n' | sed '/^$/d;s/^/"/;s/$/"/' | paste -sd, - | sed 's/^/[/;s/$/]/')
+            rm_list=$(jq -nc --arg s "$_rm_items" '$s | split(" ") | map(select(length > 0))')
         fi
     fi
-    local rs_flt=".route.rule_set = ((.route.rule_set // []) | map(select(.tag as \$t | ${rm_list} | index(\$t) | not)))"
-    [ -n "$rs_arr" ] && rs_flt="${rs_flt} + [${inject_rs}]"
+    local rs_flt='.route.rule_set = (((.route.rule_set // []) | map(select(.tag as $t | ($rm | index($t)) | not))) + $rs)'
 
     # 1) relay.json 单条原子修改: 端点注入 + 槽位规则 + rule_set 定义(同文件) + final=direct
     #    SX: 末尾接顺序规范化 —— WARP 通配规则必须排在落地规则之后, 并给仅分流的入口补直连兜底
+    # ep_json 含 WARP 私钥: 走临时文件 --slurpfile, 不拼进 jq 程序也不进 argv
+    local ep_tmp=""
+    ep_tmp=$(_make_same_dir_tmp "$RELAY_CONFIG_FILE") || { _error "无法创建临时文件。"; sleep 2; return 1; }
+    printf '%s' "$ep_json" > "$ep_tmp"
     if ! _atomic_modify_json "$RELAY_CONFIG_FILE" \
-        ".endpoints = ((.endpoints // []) | map(select(.tag != \"warp-out\"))) + [${ep_json}] | .route = (.route // {\"rules\":[]}) | .route.rules = [.route.rules[] | select((.action? // \"\") != \"resolve\")] | ${rules_flt} | ${rs_flt} | .route.final = \"direct\" | ${RELAY_RULES_NORMALIZE_FLT}"; then
+        ".endpoints = ((.endpoints // []) | map(select(.tag != \"warp-out\"))) + [\$ep[0]] | .route = (.route // {\"rules\":[]}) | .route.rules = [.route.rules[] | select((.action? // \"\") != \"resolve\")] | ${rules_flt} | ${rs_flt} | .route.final = \"direct\" | ${RELAY_RULES_NORMALIZE_FLT}" \
+        --slurpfile ep "$ep_tmp" --argjson inject_rules "$inject_rules" --argjson rm "$rm_list" --argjson rs "$inject_rs"; then
+        rm -f -- "$ep_tmp"
         mv -f "$bak_r" "$RELAY_CONFIG_FILE" 2>/dev/null || true; mv -f "$bak_c" "$CONFIG_FILE" 2>/dev/null || true
         _error "WARP 接管规则注入失败。"
         sleep 2; return 1
     fi
+    rm -f -- "$ep_tmp"
 
     # 2) config.json 定义清理 (无条件, 不再被 old_tags 门住 —— 首次应用也必须清):
     #    remove_tags = config.json 中「自身规则未引用」且与 WARP 沾边的旧定义。
     #    护栏: cfg_used 引用中的定义绝不删 —— 那组冲突已改用 warp- 前缀错开。
     if [ -n "$remove_tags" ]; then
         local rm_cfg
-        rm_cfg=$(printf '%s' "$remove_tags" | tr ' ' '\n' | sed '/^$/d;s/^/"/;s/$/"/' | paste -sd, - | sed 's/^/[/;s/$/]/')
+        rm_cfg=$(jq -nc --arg s "$remove_tags" '$s | split(" ") | map(select(length > 0))')
         if ! _atomic_modify_json "$CONFIG_FILE" \
-            "([.route.rules[]? | .rule_set[]?]) as \$cfg_used | .route.rule_set = ((.route.rule_set // []) | map(select(.tag as \$t | ((${rm_cfg} | index(\$t)) == null or (\$cfg_used | index(\$t)) != null))))"; then
+            '([.route.rules[]? | .rule_set[]?]) as $cfg_used | .route.rule_set = ((.route.rule_set // []) | map(select(.tag as $t | (($rm_cfg | index($t)) == null or ($cfg_used | index($t)) != null))))' \
+            --argjson rm_cfg "$rm_cfg"; then
             _warn "主配置 rule_set 迁移清理失败 (若组合校验报 duplicate 请重试一次)。"
         fi
     fi
@@ -4713,17 +4742,16 @@ _warp_custom_menu() {
         read -p "  请选择 [0-2]: " c
         case $c in
             1)
-                local aim_tags _t aim_rs="" aim_rule
+                local aim_tags _t aim_rs="[]" aim_rule
                 aim_tags="geosite-openai geosite-google-gemini geosite-anthropic geosite-netflix geosite-disney geosite-youtube geosite-spotify"
                 for _t in $aim_tags; do
-                    [ -n "$aim_rs" ] && aim_rs="${aim_rs},"
-                    aim_rs="${aim_rs}{type:\"remote\",tag:\"${_t}\",format:\"binary\",url:\"https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/${_t}.srs\",download_detour:\"direct\"}"
+                    aim_rs=$(printf '%s' "$aim_rs" | jq -c --arg t "$_t" '. + [{type:"remote",tag:$t,format:"binary",url:("https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/" + $t + ".srs"),download_detour:"direct"}]')
                 done
                 aim_rule=$(jq -nc --arg tags "$aim_tags" '[{rule_set:($tags | split(" ")),outbound:"warp-out"}]')
                 _warp_apply_takeover rules "$aim_rule" "$aim_rs"
                 ;;
             2)
-                local entries rs_arr="" domains="" _first=true rule_json_arr="[]"
+                local entries rs_arr="[]" domains="" rule_json_arr="[]"
                 echo -e "  ${CYAN}输入条目 (空格分隔): 规则集 https://.../xx.srs|.json 或纯域名${NC}"
                 read -p "  (回车 = WARP 专用规则集 rules/warp.json): " entries
                 [ -z "$entries" ] && entries="https://raw.githubusercontent.com/XIEBROxzz/sx-cf-lite/main/rules/warp.json"
@@ -4732,8 +4760,7 @@ _warp_custom_menu() {
                     if [[ "$e" =~ ^https?://.+\.(srs|json)$ ]]; then
                         _t=$(basename "$e" | sed -E 's/\.(srs|json)$//')
                         _fmt="binary"; [[ "$e" == *.json ]] && _fmt="source"
-                        if [ "$_first" = true ]; then _first=false; else rs_arr="${rs_arr},"; fi
-                        rs_arr="${rs_arr}{type:\"remote\",tag:\"${_t}\",format:\"${_fmt}\",url:\"${e}\",download_detour:\"direct\"}"
+                        rs_arr=$(printf '%s' "$rs_arr" | jq -c --arg t "$_t" --arg fmt "$_fmt" --arg url "$e" '. + [{type:"remote",tag:$t,format:$fmt,url:$url,download_detour:"direct"}]')
                         ok_any=true
                     elif [[ "$e" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$ ]]; then
                         domains="${domains}${e} "
@@ -4746,9 +4773,9 @@ _warp_custom_menu() {
                     _error "无有效规则条目。"
                     sleep 2; continue
                 fi
-                if [ -n "$rs_arr" ]; then
+                if [ "$rs_arr" != "[]" ]; then
                     local _rs_tags=""
-                    _rs_tags=$(printf '%s' "$rs_arr" | grep -o 'tag:"[^"]*"' | sed 's/tag:"//;s/"//' | paste -sd, -)
+                    _rs_tags=$(printf '%s' "$rs_arr" | jq -r '[.[].tag] | join(",")')
                     rule_json_arr=$(jq -nc --arg tags "$_rs_tags" '[{rule_set:($tags | split(",")),outbound:"warp-out"}]')
                 fi
                 if [ -n "$domains" ]; then
@@ -4776,13 +4803,14 @@ _warp_remove() {
         #     防止移除后 relay 残留定义与 config 保留定义 (cfg_used 引用护栏) 合并撞 duplicate
         cfg_defs=$(jq -r '[.route.rule_set[]?.tag] | unique | join(" ")' "$CONFIG_FILE" 2>/dev/null)
         local rm_list="[]"
-        [ -n "${old_tags}${cfg_defs}" ] && rm_list=$(printf '%s' "${old_tags} ${cfg_defs}" | tr ' ' '\n' | sed '/^$/d;s/^/"/;s/$/"/' | paste -sd, - | sed 's/^/[/;s/$/]/')
-        local flt="del(.endpoints[]? | select(.tag == \"warp-out\")) | .route = (.route // {\"rules\":[]}) | .route.rules = ((.route.rules // []) | map(select(.outbound? == \"warp-out\" | not) | select((.action? // \"\") != \"resolve\"))) | .route.rule_set = ((.route.rule_set // []) | map(select(.tag as \$t | ${rm_list} | index(\$t) | not))) | .route.final = \"direct\""
-        if _atomic_modify_json "$RELAY_CONFIG_FILE" "$flt"; then
+        [ -n "${old_tags}${cfg_defs}" ] && rm_list=$(jq -nc --arg s "${old_tags} ${cfg_defs}" '$s | split(" ") | map(select(length > 0))')
+        local flt='del(.endpoints[]? | select(.tag == "warp-out")) | .route = (.route // {"rules":[]}) | .route.rules = ((.route.rules // []) | map(select(.outbound? == "warp-out" | not) | select((.action? // "") != "resolve"))) | .route.rule_set = ((.route.rule_set // []) | map(select(.tag as $t | ($rm | index($t)) | not))) | .route.final = "direct"'
+        if _atomic_modify_json "$RELAY_CONFIG_FILE" "$flt" --argjson rm "$rm_list"; then
             if [ "$rm_list" != "[]" ] && [ -s "$CONFIG_FILE" ]; then
                 # 旧版迁移 —— config.json 里可能还残留老版本写入的定义; 带护栏清理 (自身规则仍引用则保留)
                 if ! _atomic_modify_json "$CONFIG_FILE" \
-                    "([.route.rules[]? | .rule_set[]?]) as \$cfg_used | .route.rule_set = ((.route.rule_set // []) | map(select(.tag as \$t | ((${rm_list} | index(\$t)) == null or (\$cfg_used | index(\$t)) != null))))"; then
+                    '([.route.rules[]? | .rule_set[]?]) as $cfg_used | .route.rule_set = ((.route.rule_set // []) | map(select(.tag as $t | (($rm | index($t)) == null or ($cfg_used | index($t)) != null))))' \
+                    --argjson rm "$rm_list"; then
                     _warn "主配置 rule_set 迁移清理失败 (不影响移除, 可忽略)。"
                 fi
             fi
@@ -4793,7 +4821,10 @@ _warp_remove() {
         local accid token
         accid=$(jq -r .account_id "$st" 2>/dev/null)
         token=$(jq -r .token "$st" 2>/dev/null)
-        if curl -sS -m 20 -X DELETE -H "Authorization: Bearer $token" -H "User-Agent: okhttp/3.12.1" \
+        # token 走 curl 配置 stdin 不进 argv; --fail 让 HTTP 错误也算注销失败
+        local token_esc="${token//\\/\\\\}"
+        token_esc="${token_esc//\"/\\\"}"
+        if printf 'header = "Authorization: Bearer %s"\n' "$token_esc" | curl -fsS -m 20 -K - -X DELETE -H "User-Agent: okhttp/3.12.1" \
             "https://api.cloudflareclient.com/v0a2158/reg/$accid" >/dev/null 2>&1; then
             _info "云端 WARP 账户已注销。"
         else
@@ -5003,7 +5034,7 @@ _nt_apply_key() {
 _nt_num() {
     case "$1" in
         ''|*[!0-9]*) printf '0' ;;
-        *) printf '%s' "$1" ;;
+        *) [ "${#1}" -le 18 ] && printf '%s' "$((10#$1))" || printf '0' ;;
     esac
 }
 
@@ -5018,8 +5049,9 @@ _nt_buf_manual_get() {
     [ -s "$f" ] || return 0
     v=$(tr -dc '0-9' < "$f" 2>/dev/null | cut -c1-4)
     [ -n "$v" ] || return 0
-    [ "$v" -ge 1 ] 2>/dev/null || return 0
-    printf '%s' "$v"
+    # 超过 512 上限的手动值不生效 (回退自动档), 10# 防 08 八进制进算术
+    [ "$((10#$v))" -ge 1 ] && [ "$((10#$v))" -le 512 ] || return 0
+    printf '%s' "$((10#$v))"
 }
 
 _nt_buf_manual_set() {
@@ -5467,11 +5499,12 @@ _nt_buf_manual_menu() {
             1)
                 read -p "  请输入缓冲上限 MB 数 (1-${cap}): " mb
                 mb=$(printf '%s' "$mb" | tr -dc '0-9')
-                if [ -z "$mb" ] || [ "$mb" -lt 1 ] || [ "$mb" -gt "$cap" ]; then
+                if [ -z "$mb" ] || [ "${#mb}" -gt 9 ] || [ "$((10#$mb))" -lt 1 ] || [ "$((10#$mb))" -gt "$cap" ]; then
                     _error "无效数值, 需要 1-${cap} 之间的整数"
                     _pause_anykey
                     continue
                 fi
+                mb=$((10#$mb))
                 _nt_buf_manual_set "$mb" || { _error "保存失败"; _pause_anykey; continue; }
                 if _nt_group_on buffer; then
                     _success "已设为手动 ${mb}MB, 立即生效并持久化"
@@ -5639,7 +5672,7 @@ _udp_pick_landing() {
     echo "" >&2
     local pick
     read -p "  选择 UDP 交给哪个落地 [1-$i] (0=取消): " pick >&2
-    [[ "$pick" =~ ^[0-9]+$ ]] && [ "$pick" -ge 1 ] && [ "$pick" -le "$i" ] || return 1
+    [[ "$pick" =~ ^[1-9][0-9]{0,8}$ ]] && [ "$pick" -le "$i" ] || return 1
     printf '%s' "${tags[$((pick-1))]}"
 }
 

@@ -24,6 +24,17 @@ export WS_EARLY_DATA_SIZE="2560"
 export WS_EARLY_DATA_HEADER="Sec-WebSocket-Protocol"
 SELF_SCRIPT_PATH="$(readlink -f "$0")"
 SCRIPT_DIR="$(dirname "$SELF_SCRIPT_PATH")"
+# 固定安装路径 (install.sh 落位处)。经 s 快捷命令运行时 SELF_SCRIPT_PATH 是
+# /tmp/sb-argo.XXXXXX 临时文件, 退出即删 —— 写进 cron 的路径必须用固定安装路径,
+# 否则 Argo 看门狗/日志清理每分钟执行不存在的脚本, 永久失效。
+INSTALLED_TUNNEL_SCRIPT="/usr/local/etc/sx-cf-lite/singbox-lite_tunnel.sh"
+# cron 里应写的脚本路径: 本体在临时目录时用固定安装路径, 否则用本体路径
+_cron_script_path() {
+    case "$SELF_SCRIPT_PATH" in
+        /tmp/*|/var/tmp/*) printf '%s\n' "$INSTALLED_TUNNEL_SCRIPT" ;;
+        *) printf '%s\n' "$SELF_SCRIPT_PATH" ;;
+    esac
+}
 SINGBOX_DIR="/usr/local/etc/sing-box"
 SINGBOX_FIXED_VERSION="1.13.21"
 SINGBOX_CORE_LOCK_FILE="${SINGBOX_DIR}/core-version.lock"
@@ -1076,7 +1087,7 @@ _install_sing_box() {
         return 1
     fi
 
-    local temp_dir extracted_bin expected actual staged_bin digest_file extracted_version
+    local temp_dir extracted_bin expected actual staged_bin archive_file extracted_version
     mkdir -p /var/tmp || { _error "创建安装临时目录失败。"; return 1; }
     local stale_dir stale_pid
     for stale_dir in /var/tmp/.singbox-install.*; do
@@ -1090,36 +1101,33 @@ _install_sing_box() {
     done
     temp_dir=$(mktemp -d /var/tmp/.singbox-install.XXXXXX) || { _error "创建临时目录失败。"; return 1; }
     printf '%s\n' "$$" > "${temp_dir}/.active"
-    digest_file="${temp_dir}/.archive.sha256"
+    archive_file="${temp_dir}/sing-box.tar.gz"
 
+    # 先完整下载落盘并校验 SHA-256, 校验通过才解压 —— 不边下载边解压,
+    # 避免被篡改的压缩包在校验前就以 root 解压 (路径穿越/符号链接窗口)。
     _info "正在下载并校验 sing-box 安装包..."
-    if command -v sha256sum &>/dev/null; then
-        wget -qO- "$download_url" | tee >(sha256sum > "$digest_file") | tar -xzf - -C "$temp_dir"
-    else
-        wget -qO- "$download_url" | tee >(openssl dgst -sha256 > "$digest_file") | tar -xzf - -C "$temp_dir"
-    fi
-    local -a stream_status=("${PIPESTATUS[@]}")
-    if [ "${stream_status[0]:-1}" -ne 0 ] || [ "${stream_status[2]:-1}" -ne 0 ]; then
+    if ! wget -q -O "$archive_file" "$download_url" || [ ! -s "$archive_file" ]; then
         _error "sing-box 安装包下载失败。"
         rm -rf "$temp_dir"
         return 1
     fi
-    local digest_wait=0
-    while [ ! -s "$digest_file" ] && [ "$digest_wait" -lt 50 ]; do
-        sleep 0.1
-        digest_wait=$((digest_wait + 1))
-    done
     expected="${asset_digest#sha256:}"
     if command -v sha256sum &>/dev/null; then
-        actual=$(awk '{print $1}' "$digest_file" 2>/dev/null)
+        actual=$(sha256sum "$archive_file" 2>/dev/null | awk '{print $1}')
     else
-        actual=$(awk '{print $NF}' "$digest_file" 2>/dev/null)
+        actual=$(openssl dgst -sha256 "$archive_file" 2>/dev/null | awk '{print $NF}')
     fi
     if [ -z "$expected" ] || [ -z "$actual" ] || [ "${expected,,}" != "${actual,,}" ]; then
         _error "sing-box 安装包 SHA-256 校验失败，已拒绝替换核心。"
         rm -rf "$temp_dir"
         return 1
     fi
+    if ! tar -xzf "$archive_file" -C "$temp_dir"; then
+        _error "sing-box 安装包解压失败。"
+        rm -rf "$temp_dir"
+        return 1
+    fi
+    rm -f -- "$archive_file"
 
     extracted_bin=$(find "$temp_dir" -name sing-box -type f 2>/dev/null | head -n 1)
     if [ -z "$extracted_bin" ]; then
@@ -1376,7 +1384,8 @@ _start_argo_tunnel() {
 
         # SX: 关闭进行中的锁 fd (8/9/219), 防止 cloudflared 守护进程继承 fd 9 (.singboxlite.lock)
         #     而永久持锁, 导致一切后续状态锁等待超时 (xray 侧同款配方)。
-        nohup "${CLOUDFLARED_BIN}" tunnel --protocol http2 --no-autoupdate run --token "$token" > "${log_file}" 2>&1 8>&- 9>&- 219>&- &
+        # token 走 TUNNEL_TOKEN 环境变量 (cloudflared 官方支持), 不进 argv, ps 不可见。
+        TUNNEL_TOKEN="$token" nohup "${CLOUDFLARED_BIN}" tunnel --protocol http2 --no-autoupdate run > "${log_file}" 2>&1 8>&- 9>&- 219>&- &
 
         local cf_pid=$!
         printf '%s\n' "$cf_pid" > "${pid_file}"
@@ -2032,7 +2041,9 @@ _add_argo_node() {
         credential_key="password"; credential_val="$password"
     fi
 
-    local argo_meta=$(jq -n \
+    # token 走环境变量进 jq, 不进 argv (ps 可见); argo_meta 含 token,
+    # 并入元数据时同样走 env, 不把整串拼进 jq filter 参数。
+    local argo_meta=$(SX_ARGO_TOKEN="$token" jq -n \
         --arg tag "$tag" \
         --arg name "$name" \
         --arg domain "$tunnel_domain" \
@@ -2042,16 +2053,16 @@ _add_argo_node() {
         --arg path "$ws_path" \
         --arg protocol "${protocol}-ws" \
         --arg type "$argo_type" \
-        --arg token "$token" \
         --arg tunnel_id "$tunnel_id" \
         --arg zone_id "$zone_id" \
         --arg created "$(date '+%Y-%m-%d %H:%M:%S')" \
-        '{($tag): {name: $name, domain: $domain, local_port: ($port|tonumber), ($cred_key): $cred_val, path: $path, protocol: $protocol, type: $type, token: $token, tunnel_id: $tunnel_id, zone_id: $zone_id, created_at: $created}}')
+        '{($tag): {name: $name, domain: $domain, local_port: ($port|tonumber), ($cred_key): $cred_val, path: $path, protocol: $protocol, type: $type, token: env.SX_ARGO_TOKEN, tunnel_id: $tunnel_id, zone_id: $zone_id, created_at: $created}}')
 
     if [ ! -f "$ARGO_METADATA_FILE" ]; then
         echo '{}' > "$ARGO_METADATA_FILE"
     fi
-    _atomic_modify_json "$ARGO_METADATA_FILE" ". + $argo_meta"
+    ( export SX_ARGO_META="$argo_meta"
+      _atomic_modify_json "$ARGO_METADATA_FILE" '. + (env.SX_ARGO_META | fromjson)' )
 
     local proxy_json=""
     if [ "$protocol" == "vless" ]; then
@@ -2260,23 +2271,33 @@ _delete_argo_node() {
 
     _info "正在删除节点: ${selected_name} (端口: ${selected_port})..."
 
+    # 各步照常全做 (删除范围不变), 但逐个查返回值: 有一步失败就不报"已删除"
+    local delete_failures=""
     # SX 防拒删: 先停隧道断开连接再删云端 —— cfd_tunnel 带活跃连接时 CF API 拒绝删除
-    _stop_argo_tunnel "$selected_port"
+    _stop_argo_tunnel "$selected_port" || delete_failures="${delete_failures} 停隧道"
     sleep 2
-    _cf_remove_for_node_key "$selected_key"
+    _cf_remove_for_node_key "$selected_key" || delete_failures="${delete_failures} 云端清理"
 
-    _atomic_modify_json "$CONFIG_FILE" "del(.inbounds[] | select(.tag == \"$selected_key\"))"
+    _atomic_modify_json "$CONFIG_FILE" "del(.inbounds[] | select(.tag == \"$selected_key\"))" \
+        || delete_failures="${delete_failures} 主配置入站"
 
-    _atomic_modify_json "$ARGO_METADATA_FILE" 'del(.[$tag])' --arg tag "$selected_key"
+    _atomic_modify_json "$ARGO_METADATA_FILE" 'del(.[$tag])' --arg tag "$selected_key" \
+        || delete_failures="${delete_failures} 元数据"
 
-    _remove_node_from_yaml "$selected_name"
+    _remove_node_from_yaml "$selected_name" || delete_failures="${delete_failures} clash.yaml"
 
-    if [ "$(jq 'length' "$ARGO_METADATA_FILE" 2>/dev/null)" -eq 0 ]; then
+    local remaining_nodes
+    remaining_nodes=$(jq 'length' "$ARGO_METADATA_FILE" 2>/dev/null)
+    if [[ "$remaining_nodes" =~ ^[0-9]+$ ]] && [ "$remaining_nodes" -eq 0 ]; then
         _disable_argo_watchdog
     fi
 
-    _manage_service "restart"
+    _manage_service "restart" || delete_failures="${delete_failures} 服务重启"
 
+    if [ -n "$delete_failures" ]; then
+        _error "节点 ${selected_name} 删除未完全成功, 失败步骤:${delete_failures}。请检查后重试删除。"
+        return 1
+    fi
     _success "节点 ${selected_name} 已删除！"
 }
 
@@ -2688,15 +2709,23 @@ _ensure_argo_cron() {
 }
 
 _enable_argo_watchdog() {
-    local job="* * * * * bash ${SELF_SCRIPT_PATH} keepalive >/dev/null 2>&1"
+    # cron 路径用固定安装路径 (经 s 运行时 SELF_SCRIPT_PATH 是退出即删的 /tmp 临时文件)
+    local cron_path
+    cron_path=$(_cron_script_path)
+    local job="* * * * * bash ${cron_path} keepalive >/dev/null 2>&1"
 
     _ensure_argo_cron || return 1
+    if [ ! -f "$cron_path" ]; then
+        _error "看门狗脚本不存在: ${cron_path} (请先用 install.sh 安装), 未启用守护。"
+        return 1
+    fi
     if crontab -l 2>/dev/null | grep -Fq "$job"; then
         return 0
     fi
 
     _info "正在添加后台守护进程 (Watchdog)..."
-    if (crontab -l 2>/dev/null; echo "$job") | crontab -; then
+    # 顺带清掉旧版写进 cron 的 /tmp 临时脚本看门狗行 (s 壳的 sb-argo.* 临时文件, 早已不存在)
+    if { crontab -l 2>/dev/null | grep -vE 'bash /tmp/sb-argo\.[^[:space:]]* keepalive'; echo "$job"; } | crontab -; then
         _success "守护进程已启用！(每分钟检查并自动修复失效隧道)"
         return 0
     fi
@@ -2706,11 +2735,18 @@ _enable_argo_watchdog() {
 }
 
 _disable_argo_watchdog() {
-    local job="bash ${SELF_SCRIPT_PATH} keepalive"
+    local cron_path
+    cron_path=$(_cron_script_path)
+    local job="bash ${cron_path} keepalive"
+    local self_job="bash ${SELF_SCRIPT_PATH} keepalive"
 
-    if crontab -l 2>/dev/null | grep -Fq "$job"; then
+    if crontab -l 2>/dev/null | grep -Fq -e "$job" -e "$self_job" \
+        || crontab -l 2>/dev/null | grep -qE 'bash /tmp/sb-argo\.[^[:space:]]* keepalive'; then
         _info "正在移除后台守护进程..."
-        crontab -l 2>/dev/null | grep -Fv "$job" | crontab -
+        crontab -l 2>/dev/null \
+            | grep -Fv -e "$job" -e "$self_job" \
+            | grep -vE 'bash /tmp/sb-argo\.[^[:space:]]* keepalive' \
+            | crontab -
         _success "守护进程已移除。"
     fi
 }
@@ -3050,11 +3086,15 @@ _setup_log_cleanup() {
     }
 
     local tag="# sing-box-log-cleanup"
-    local job="17 * * * * bash ${SELF_SCRIPT_PATH} cleanup-logs >/dev/null 2>&1 ${tag}"
+    # cron 路径用固定安装路径 (经 s 运行时 SELF_SCRIPT_PATH 是退出即删的 /tmp 临时文件)
+    local cron_path
+    cron_path=$(_cron_script_path)
+    local job="17 * * * * bash ${cron_path} cleanup-logs >/dev/null 2>&1 ${tag}"
     local current
     current=$(crontab -l 2>/dev/null || true)
-    if ! printf '%s\n' "$current" | grep -Fq "$tag"; then
-        { printf '%s\n' "$current"; printf '%s\n' "$job"; } | sed '/^$/d' | crontab - || return 1
+    if ! printf '%s\n' "$current" | grep -Fq "$job"; then
+        # 已有同 tag 但路径不对的旧行 (如指向 /tmp 临时文件) 一并换掉, 不留失效行
+        { printf '%s\n' "$current" | grep -Fv "$tag"; printf '%s\n' "$job"; } | sed '/^$/d' | crontab - || return 1
     fi
     _cleanup_runtime_logs
 }
@@ -3688,17 +3728,31 @@ _argo_delete_node_headless() {
     selected_name=$(jq -r --arg k "$key" '.[$k].name // empty' "$ARGO_METADATA_FILE" 2>/dev/null)
     selected_port=$(jq -r --arg k "$key" '.[$k].local_port // empty' "$ARGO_METADATA_FILE" 2>/dev/null)
     _info "正在删除节点: ${selected_name:-$key} (端口: ${selected_port:-?})..."
+    # 各步照常全做 (删除范围不变), 但逐个查返回值: 有一步失败就不报"已删除"
+    local delete_failures=""
     # SX 防拒删: 先停隧道断开连接再删云端 —— cfd_tunnel 带活跃连接时 CF API 拒绝删除
-    [ -n "$selected_port" ] && _stop_argo_tunnel "$selected_port"
+    if [ -n "$selected_port" ]; then
+        _stop_argo_tunnel "$selected_port" || delete_failures="${delete_failures} 停隧道"
+    fi
     sleep 2
-    _cf_remove_for_node_key "$key"
-    _atomic_modify_json "$CONFIG_FILE" "del(.inbounds[] | select(.tag == \"$key\"))"
-    _atomic_modify_json "$ARGO_METADATA_FILE" 'del(.[$tag])' --arg tag "$key"
-    [ -n "$selected_name" ] && _remove_node_from_yaml "$selected_name"
-    if [ "$(jq 'length' "$ARGO_METADATA_FILE" 2>/dev/null)" -eq 0 ]; then
+    _cf_remove_for_node_key "$key" || delete_failures="${delete_failures} 云端清理"
+    _atomic_modify_json "$CONFIG_FILE" "del(.inbounds[] | select(.tag == \"$key\"))" \
+        || delete_failures="${delete_failures} 主配置入站"
+    _atomic_modify_json "$ARGO_METADATA_FILE" 'del(.[$tag])' --arg tag "$key" \
+        || delete_failures="${delete_failures} 元数据"
+    if [ -n "$selected_name" ]; then
+        _remove_node_from_yaml "$selected_name" || delete_failures="${delete_failures} clash.yaml"
+    fi
+    local remaining_nodes
+    remaining_nodes=$(jq 'length' "$ARGO_METADATA_FILE" 2>/dev/null)
+    if [[ "$remaining_nodes" =~ ^[0-9]+$ ]] && [ "$remaining_nodes" -eq 0 ]; then
         _disable_argo_watchdog
     fi
-    _manage_service "restart"
+    _manage_service "restart" || delete_failures="${delete_failures} 服务重启"
+    if [ -n "$delete_failures" ]; then
+        _error "节点 ${selected_name:-$key} 删除未完全成功, 失败步骤:${delete_failures}。请检查后重试删除。"
+        return 1
+    fi
     _success "节点 ${selected_name} 已删除！"
     return 0
 }

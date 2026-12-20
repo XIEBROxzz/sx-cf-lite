@@ -16,34 +16,54 @@ FILES="singbox.sh advanced_relay.sh parser.sh cf_lite.sh singbox-lite_tunnel.sh"
 
 [ "$(id -u)" = "0" ] || { echo "请用 root 运行: bash install.sh"; exit 1; }
 command -v curl >/dev/null 2>&1 || { echo "缺少 curl, 请先安装 (apt/yum/apk install curl)"; exit 1; }
+command -v bash >/dev/null 2>&1 || { echo "缺少 bash, 请先安装 (apt/yum/apk install bash)"; exit 1; }
 
-mkdir -p "$DEST"
+# --local 目录不存在必须报错, 不能静默改走在线下载 (用户以为装本地版实际装远程版)
+if [ "${1:-}" = "--local" ]; then
+    [ -n "${2:-}" ] && [ -d "$2" ] || { echo "--local 目录不存在: ${2:-<未指定>}"; exit 1; }
+fi
 
-if [ "${1:-}" = "--local" ] && [ -d "${2:-}" ]; then
+mkdir -p "$DEST" || exit 1
+
+# 五件套先全部下载/复制到暂存目录并逐个 bash -n 校验, 全部成功才落位;
+# 中途失败不留下新旧混杂的半套脚本, 已装旧版保持原样。
+STAGE=$(mktemp -d "${TMPDIR:-/tmp}/sx-install.XXXXXX") || { echo "创建暂存目录失败"; exit 1; }
+trap 'rm -rf "$STAGE"' EXIT
+if [ "${1:-}" = "--local" ]; then
     echo "本地安装模式: 从 $2 复制五件套"
     for f in $FILES; do
         [ -f "$2/$f" ] || { echo "缺少 $f"; exit 1; }
-        cp -f "$2/$f" "$DEST/$f" || exit 1
+        cp -f "$2/$f" "$STAGE/$f" || exit 1
     done
 else
     for f in $FILES; do
         echo "下载 $f ..."
-        curl -fsSL "$BASE/$f" -o "$DEST/$f" || { echo "下载失败: $f (检查网络或确认仓库已推送)"; exit 1; }
+        curl -fsSL "$BASE/$f" -o "$STAGE/$f" || { echo "下载失败: $f (检查网络或确认仓库已推送)"; exit 1; }
     done
 fi
-chmod +x "$DEST"/*.sh
+for f in $FILES; do
+    [ -s "$STAGE/$f" ] && bash -n "$STAGE/$f" || { echo "校验失败 (为空或语法错误): $f, 未落位"; exit 1; }
+done
+for f in $FILES; do
+    mv -f "$STAGE/$f" "$DEST/$f" || { echo "落位失败: $f"; exit 1; }
+    chmod +x "$DEST/$f" || exit 1
+done
+rm -rf "$STAGE"
+trap - EXIT
 ln -sf "$DEST/singbox.sh" "$BIN_LINK"
 # SX: s = CF-B Argo 隧道直达 (与 x 同款拉取壳: 每次执行拉仓库最新版; 网络不通回退本地副本)
 # 先摘除旧软链, 防止追加时的 cat> 顺着软链写坏目标脚本
 rm -f /usr/local/bin/s
 cat > /usr/local/bin/s << 'SCEOF'
 #!/bin/sh
+# sx-shortcut-v2: 下载后 bash -n 校验, 失败/损坏回退本地副本
 tmp=$(mktemp /tmp/sb-argo.xXXXXXX) 2>/dev/null
-if [ -n "$tmp" ] && curl -fsSL https://raw.githubusercontent.com/XIEBROxzz/sx-cf-lite/main/singbox-lite_tunnel.sh -o "$tmp" 2>/dev/null; then
+if [ -n "$tmp" ] && curl -fsSL https://raw.githubusercontent.com/XIEBROxzz/sx-cf-lite/main/singbox-lite_tunnel.sh -o "$tmp" 2>/dev/null && [ -s "$tmp" ] && bash -n "$tmp" 2>/dev/null; then
     trap 'rm -f "$tmp"' EXIT
     bash "$tmp" "$@"
 else
-    echo "[注意] 网络拉取失败, 使用本地副本" >&2
+    [ -n "$tmp" ] && rm -f "$tmp"
+    echo "[注意] 网络拉取失败或下载内容校验不通过, 使用本地副本" >&2
     exec bash /usr/local/etc/sx-cf-lite/singbox-lite_tunnel.sh "$@"
 fi
 SCEOF

@@ -276,7 +276,8 @@ _parse_query() {
 
     IFS='&' read -r -a pairs <<< "$query"
     for pair in "${pairs[@]}"; do
-        [[ -n "$pair" ]] || return 1
+        # 尾随/连续 & 产生的空 pair 直接跳过 (真实分享链接常带尾随 &)
+        [[ -n "$pair" ]] || continue
         raw_key="${pair%%=*}"
         if [[ "$pair" == *=* ]]; then
             raw_value="${pair#*=}"
@@ -284,9 +285,10 @@ _parse_query() {
             raw_value=""
         fi
 
-        _url_decode "$raw_key" 1 || return 1
+        # 分享链接不是 form-urlencoded: + 是字面加号 (如 obfs-password/path), 不解码成空格
+        _url_decode "$raw_key" 0 || return 1
         key="$DECODED_VALUE"
-        _url_decode "$raw_value" 1 || return 1
+        _url_decode "$raw_value" 0 || return 1
         value="$DECODED_VALUE"
         [[ "$key" =~ ^[A-Za-z0-9._~-]+$ ]] || return 1
         [[ -z "${QUERY_PRESENT[$key]+x}" ]] || return 1
@@ -371,7 +373,7 @@ _parse_vless_reality_vision() {
     if ! output=$(jq -n \
         --arg server "$VLESS_SERVER" \
         --argjson port "$VLESS_PORT" \
-        --arg uuid "$VLESS_UUID" \
+        --rawfile uuid <(printf '%s' "$VLESS_UUID") \
         --arg sni "$sni" \
         --arg public_key "$public_key" \
         --arg short_id "$short_id" \
@@ -395,7 +397,7 @@ _parse_vless_tcp() {
     if ! output=$(jq -n \
         --arg server "$VLESS_SERVER" \
         --argjson port "$VLESS_PORT" \
-        --arg uuid "$VLESS_UUID" \
+        --rawfile uuid <(printf '%s' "$VLESS_UUID") \
         '{type:"vless",tag:"proxy",server:$server,server_port:$port,uuid:$uuid,network:"tcp"}'); then
         _fatal "生成纯 VLESS TCP outbound 失败"
     fi
@@ -440,7 +442,9 @@ _parse_vless_ws_tls() {
         ws_query="${path#*\?}"
         path="${path%%\?*}"
         if [[ "$ws_query" =~ (^|&)ed=([0-9]+) ]]; then
-            early_json=$(jq -nc --argjson ed "${BASH_REMATCH[2]}" '{max_early_data:$ed,early_data_header_name:"Sec-WebSocket-Protocol"}')
+            local ed_val="${BASH_REMATCH[2]}"
+            (( ${#ed_val} <= 9 )) || _fatal "VLESS WS ed 参数数值过大"
+            early_json=$(jq -nc --argjson ed "$((10#$ed_val))" '{max_early_data:$ed,early_data_header_name:"Sec-WebSocket-Protocol"}') || _fatal "生成 VLESS WS early data 失败"
         fi
     fi
     [[ -n "$path" && "$path" == /* ]] || path="/"
@@ -462,7 +466,7 @@ _parse_vless_ws_tls() {
     if ! output=$(jq -n \
         --arg server "$VLESS_SERVER" \
         --argjson port "$VLESS_PORT" \
-        --arg uuid "$VLESS_UUID" \
+        --rawfile uuid <(printf '%s' "$VLESS_UUID") \
         --arg sni "$sni" \
         --arg host "$host" \
         --arg path "$path" \
@@ -538,7 +542,7 @@ _parse_ss_uri() {
         --arg server "$PARSED_SERVER" \
         --argjson port "$PARSED_PORT" \
         --arg method "$method" \
-        --arg password "$password" \
+        --rawfile password <(printf '%s' "$password") \
         '{type:"shadowsocks",tag:"proxy",server:$server,server_port:$port,method:$method,password:$password}'); then
         _fatal "生成 Shadowsocks outbound 失败"
     fi
@@ -627,7 +631,7 @@ _parse_http_uri() {
                 --arg server "$PARSED_SERVER" \
                 --argjson port "$PARSED_PORT" \
                 --arg user "$username" \
-                --arg pass "$password" \
+                --rawfile pass <(printf '%s' "$password") \
                 --arg sni "$sni" \
                 --argjson insecure "$insecure" \
                 '{type:"http",tag:"proxy",server:$server,server_port:$port,username:$user,password:$pass,tls:{enabled:true,server_name:$sni,insecure:$insecure}}')
@@ -645,7 +649,7 @@ _parse_http_uri() {
                 --arg server "$PARSED_SERVER" \
                 --argjson port "$PARSED_PORT" \
                 --arg user "$username" \
-                --arg pass "$password" \
+                --rawfile pass <(printf '%s' "$password") \
                 '{type:"http",tag:"proxy",server:$server,server_port:$port,username:$user,password:$pass}')
         else
             output=$(jq -n \
@@ -726,13 +730,13 @@ _parse_hysteria2_uri() {
     if [[ -n "$obfs" ]]; then
         [[ "$obfs" == "salamander" ]] || _fatal "Hysteria2 仅支持 salamander 混淆"
         [[ -n "$obfs_password" ]] || _fatal "Hysteria2 salamander 混淆缺少 obfs-password"
-        obfs_json=$(jq -nc --arg pw "$obfs_password" '{type:"salamander",password:$pw}')
+        obfs_json=$(jq -nc --rawfile pw <(printf '%s' "$obfs_password") '{type:"salamander",password:$pw}')
     fi
 
     if ! output=$(jq -nc \
         --arg server "$server" \
         --argjson port "$port" \
-        --arg password "$password" \
+        --rawfile password <(printf '%s' "$password") \
         --arg sni "$sni" \
         --argjson insecure "$insecure" \
         --argjson obfs "$obfs_json" \
@@ -768,10 +772,14 @@ _parse_tuic_uri() {
     userinfo="${authority%%@*}"
     endpoint="${authority#*@}"
     [[ "$endpoint" != *@* ]] || _fatal "TUIC 链接的服务器地址格式错误"
+    # 先解码再拆: sx 自己生成的 tuic://uuid%3Apassword@ 写法, 以及密码里的 %40/%3A
+    _url_decode "$userinfo" 0 || _fatal "TUIC 凭据包含无效 URL 编码"
+    userinfo="$DECODED_VALUE"
     [[ "$userinfo" == *:* ]] || _fatal "TUIC 链接缺少 uuid:password 凭据"
     uuid="${userinfo%%:*}"
     password="${userinfo#*:}"
     [[ -n "$password" ]] || _fatal "TUIC 密码为空"
+    [[ "$password" != *$'\r'* && "$password" != *$'\n'* ]] || _fatal "TUIC 密码包含无效控制字符"
     [[ "$uuid" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] || _fatal "TUIC UUID 格式无效"
 
     _split_host_port "$endpoint" || _fatal "TUIC 服务器地址或端口无效"
@@ -801,8 +809,8 @@ _parse_tuic_uri() {
     if ! output=$(jq -nc \
         --arg server "$server" \
         --argjson port "$port" \
-        --arg uuid "$uuid" \
-        --arg password "$password" \
+        --rawfile uuid <(printf '%s' "$uuid") \
+        --rawfile password <(printf '%s' "$password") \
         --arg cc "$cc" \
         --arg ur "$ur" \
         --arg sni "$sni" \
@@ -867,7 +875,7 @@ _parse_trojan_uri() {
     esac
 
     local tls_part="{}"
-    if [[ "$security" == "tls" || "$security" == "none" && "$trans" == "ws" ]]; then
+    if [[ "$security" == "tls" ]]; then
         [[ -n "$sni" ]] || sni="$server"
         _validate_server "$sni" || _fatal "Trojan SNI 无效"
         tls_part=$(jq -nc --arg sni "$sni" --argjson insecure "$insecure" '{enabled:true,server_name:$sni,insecure:$insecure}')
@@ -886,11 +894,13 @@ _parse_trojan_uri() {
             tj_query="${path#*\?}"
             path="${path%%\?*}"
             if [[ "$tj_query" =~ (^|&)ed=([0-9]+) ]]; then
-                tj_early=$(jq -nc --argjson ed "${BASH_REMATCH[2]}" '{max_early_data:$ed,early_data_header_name:"Sec-WebSocket-Protocol"}')
+                local tj_ed="${BASH_REMATCH[2]}"
+                (( ${#tj_ed} <= 9 )) || _fatal "Trojan WS ed 参数数值过大"
+                tj_early=$(jq -nc --argjson ed "$((10#$tj_ed))" '{max_early_data:$ed,early_data_header_name:"Sec-WebSocket-Protocol"}') || _fatal "生成 Trojan WS early data 失败"
             fi
         fi
         [[ -n "$path" && "$path" == /* ]] || _fatal "Trojan WS 节点缺少以 / 开头的 path"
-        [[ -n "$host" ]] || host="$sni"
+        [[ -n "$host" ]] || host="${sni:-$server}"
         _validate_server "$host" || _fatal "Trojan WS Host 无效"
         transport_part=$(jq -nc --arg p "$path" --arg h "$host" --argjson early "$tj_early" '({type:"ws",path:$p,headers:{Host:$h}} + $early)')
     fi
@@ -898,7 +908,7 @@ _parse_trojan_uri() {
     if ! output=$(jq -nc \
         --arg server "$server" \
         --argjson port "$port" \
-        --arg password "$password" \
+        --rawfile password <(printf '%s' "$password") \
         --argjson tls "$tls_part" \
         --argjson transport "$transport_part" \
         '{type:"trojan",tag:"proxy",server:$server,server_port:$port,password:$password}
@@ -975,7 +985,7 @@ _parse_anytls_uri() {
     if ! output=$(jq -nc \
         --arg server "$server" \
         --argjson port "$port" \
-        --arg password "$password" \
+        --rawfile password <(printf '%s' "$password") \
         --arg sni "$sni" \
         --argjson insecure "$insecure" \
         --arg fp "$fp" \
@@ -1073,7 +1083,7 @@ _parse_snell_uri() {
         --arg server "$server" \
         --argjson port "$port" \
         --argjson version "$version" \
-        --arg psk "$psk" \
+        --rawfile psk <(printf '%s' "$psk") \
         --argjson reuse "$reuse" \
         --arg mode "$mode" \
         --arg obfs_mode "$obfs_mode" \
