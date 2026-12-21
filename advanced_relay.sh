@@ -265,6 +265,18 @@ _prepare_run_dir() {
     chmod 700 "$RUN_DIR" || return 1
 }
 
+# GitHub API 限流兜底 (NAT 共享出口 IP 时 api.github.com 额度易被打光返回 403):
+# 查最新版 tag 走 releases/latest 重定向, 资产 SHA256 走 expanded_assets 页面,
+# 两者都不吃 API 额度; 解析不到摘要时调用方拒绝安装, 不降级无校验。
+_github_latest_tag() {
+    curl -sI --max-time 15 "https://github.com/$1/releases/latest" 2>/dev/null \
+        | tr -d '\r' | sed -n 's|^[Ll]ocation:.*/releases/tag/||p' | head -n 1
+}
+_github_asset_digest() {
+    curl -fsSL --max-time 30 "https://github.com/$1/releases/expanded_assets/$2" 2>/dev/null \
+        | grep -F "digest for $3\"" | grep -o 'sha256:[0-9a-f]\{64\}' | head -n 1
+}
+
 # [修复] 独立定义 _install_yq，确保子脚本可独立运行
 _install_yq() {
     if [ ! -x "$YQ_BINARY" ] || ! "$YQ_BINARY" --version >/dev/null 2>&1; then
@@ -283,6 +295,10 @@ _install_yq() {
         order_tmp=$(mktemp /tmp/singboxlite-yq-order.XXXXXX) || { rm -f -- "$tmp" "$checksums_tmp"; return 1; }
         release_json=$(curl -fsSL --max-time 15 https://api.github.com/repos/mikefarah/yq/releases/latest 2>/dev/null) || true
         release_tag=$(printf '%s' "$release_json" | jq -r '.tag_name // empty' 2>/dev/null)
+        if [[ ! "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            # API 限流兜底: 走 releases/latest 重定向拿 tag (下载/校验本来就不走 API)
+            release_tag=$(_github_latest_tag mikefarah/yq)
+        fi
         if [[ ! "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             rm -f -- "$tmp" "$checksums_tmp" "$order_tmp"
             _error "无法解析 yq 官方 release tag"

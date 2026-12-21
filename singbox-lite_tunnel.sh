@@ -792,6 +792,18 @@ _release_install_cache() {
     return 0
 }
 
+# GitHub API 限流兜底 (NAT 共享出口 IP 时 api.github.com 额度易被打光返回 403):
+# 查最新版 tag 走 releases/latest 重定向, 资产 SHA256 走 expanded_assets 页面,
+# 两者都不吃 API 额度; 解析不到摘要时调用方拒绝安装, 不降级无校验。
+_github_latest_tag() {
+    curl -sI --max-time 15 "https://github.com/$1/releases/latest" 2>/dev/null \
+        | tr -d '\r' | sed -n 's|^[Ll]ocation:.*/releases/tag/||p' | head -n 1
+}
+_github_asset_digest() {
+    curl -fsSL --max-time 30 "https://github.com/$1/releases/expanded_assets/$2" 2>/dev/null \
+        | grep -F "digest for $3\"" | grep -o 'sha256:[0-9a-f]\{64\}' | head -n 1
+}
+
 # 安装 yq
 _install_yq() {
     if [ ! -x "$YQ_BINARY" ] || ! "$YQ_BINARY" --version >/dev/null 2>&1; then
@@ -808,6 +820,10 @@ _install_yq() {
         local release_json release_tag release_base
         release_json=$(curl -fsSL --max-time 15 https://api.github.com/repos/mikefarah/yq/releases/latest 2>/dev/null) || true
         release_tag=$(printf '%s' "$release_json" | jq -r '.tag_name // empty' 2>/dev/null)
+        if [[ ! "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            # API 限流兜底: 走 releases/latest 重定向拿 tag (下载/校验本来就不走 API)
+            release_tag=$(_github_latest_tag mikefarah/yq)
+        fi
         if [[ ! "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             _error "无法解析 yq 官方 release tag。"
             return 1
@@ -1049,7 +1065,7 @@ _install_sing_box() {
     local search_pattern="linux-${arch_tag}${libc_suffix}.tar.gz"
     local asset_info release_tag release_draft release_prerelease
     local asset_count asset_name download_url asset_digest release_version expected_asset_name
-    if ! asset_info=$(curl -fsSL --retry 3 --connect-timeout 10 "$api_url" | jq -r --arg pattern "$search_pattern" '
+    asset_info=$(curl -fsSL --retry 3 --connect-timeout 10 "$api_url" | jq -r --arg pattern "$search_pattern" '
         [.assets[] | select(.name | endswith($pattern))] as $matches
         | [(.tag_name // ""),
            (if (.draft | type) == "boolean" then .draft else true end),
@@ -1057,11 +1073,29 @@ _install_sing_box() {
            ($matches | length), ($matches[0].name // ""),
            ($matches[0].browser_download_url // ""), ($matches[0].digest // "")]
         | @tsv
-    '); then
-        _error "无法读取 sing-box 官方发布信息。"
-        return 1
-    fi
+    ') || asset_info=""
     IFS=$'\t' read -r release_tag release_draft release_prerelease asset_count asset_name download_url asset_digest <<< "$asset_info"
+    if [[ ! "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+        || [ "$release_draft" != "false" ] || [ "$release_prerelease" != "false" ] \
+        || [ "$asset_count" != "1" ] \
+        || [[ ! "$asset_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+        # API 限流兜底: latest 走重定向拿 tag (本身指向正式版, 跳过 draft/prerelease 检查),
+        # 固定版直接拼 tag; SHA256 从 expanded_assets 页面解析, 解析不到仍拒绝安装。
+        if [ "$requested_version" = "latest" ]; then
+            release_tag=$(_github_latest_tag SagerNet/sing-box)
+        else
+            release_tag="v${requested_version}"
+        fi
+        if [[ "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            asset_name="sing-box-${release_tag#v}-linux-${arch_tag}${libc_suffix}.tar.gz"
+            download_url="https://github.com/SagerNet/sing-box/releases/download/${release_tag}/${asset_name}"
+            asset_digest=$(_github_asset_digest SagerNet/sing-box "$release_tag" "$asset_name")
+            asset_count=1
+            release_draft=false
+            release_prerelease=false
+            _warn "GitHub API 不可用（可能限流），已改走官方 release 页面解析 sing-box ${release_tag}。"
+        fi
+    fi
     if [[ ! "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
         || [ "$release_draft" != "false" ] || [ "$release_prerelease" != "false" ]; then
         _error "sing-box 官方发布元数据无效或不是稳定版，已拒绝安装。"
@@ -1229,15 +1263,23 @@ _install_cloudflared() {
 
     local asset_name="cloudflared-linux-${arch_tag}"
     local asset_count asset_info download_url asset_digest expected actual
-    if ! asset_info=$(curl -fsSL --retry 3 --connect-timeout 10 https://api.github.com/repos/cloudflare/cloudflared/releases/latest | jq -r --arg name "$asset_name" '
+    asset_info=$(curl -fsSL --retry 3 --connect-timeout 10 https://api.github.com/repos/cloudflare/cloudflared/releases/latest | jq -r --arg name "$asset_name" '
         [.assets[] | select(.name == $name)] as $matches
         | [($matches | length), ($matches[0].browser_download_url // ""), ($matches[0].digest // "")]
         | @tsv
-    '); then
-        _error "无法读取 cloudflared 官方发布信息。"
-        return 1
-    fi
+    ') || asset_info=""
     IFS=$'\t' read -r asset_count download_url asset_digest <<< "$asset_info"
+    if [ "$asset_count" != "1" ] || [[ ! "$asset_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+        # API 限流兜底: 重定向拿 tag + expanded_assets 页面解析 SHA256, 解析不到仍拒绝安装。
+        local cf_tag
+        cf_tag=$(_github_latest_tag cloudflare/cloudflared)
+        if [[ "$cf_tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            download_url="https://github.com/cloudflare/cloudflared/releases/download/${cf_tag}/${asset_name}"
+            asset_digest=$(_github_asset_digest cloudflare/cloudflared "$cf_tag" "$asset_name")
+            asset_count=1
+            _warn "GitHub API 不可用（可能限流），已改走官方 release 页面解析 cloudflared ${cf_tag}。"
+        fi
+    fi
     if [ "$asset_count" != "1" ]; then
         _error "cloudflared 官方发布中目标资产数量异常 (${asset_count:-无法解析})。"
         return 1
