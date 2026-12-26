@@ -22,6 +22,8 @@ umask 077
 #     1.3: 进阶转发添加完成后按任意键返回菜单 (方向键不会串到下一次菜单输入)
 #     1.4: 修复 [5] 删除落地节点永远失败 (jq 过滤器少引号 → relay/0 is not defined);
 #          落地关系/对接列表改显示自定义节点名; 校验失败时打印 sing-box 原话
+#     1.79.23: HY2 DER pin 且未声明 insecure=1 时拒绝导入, 支持冒号指纹;
+#           卸载同时清理 s 入口看门狗; s 入口端口冲突检查补齐; s/x 优先运行本地副本。
 #     1.79.22: HY2 pin 格式澄清/修复: 分享链接 pinSHA256 官方格式就是叶证书 DER
 #           指纹 hex (openssl x509 -fingerprint -sha256), 生成端原本就对, 不改;
 #           错在 parser 把 DER hex 塞进 sing-box certificate_public_key_sha256
@@ -294,7 +296,7 @@ umask 077
 #     1.6: 规则整理时 reject 规则恒排第一 (供"拒绝 QUIC"这类动作规则常驻); 绑定入口不再删 reject 规则
 #     1.5: 进阶转发菜单重排 (8=分流管理 / R=清空 / 9=WARP / 10=端口转发, 四组分区);
 #          中转规则与 WARP 接管规则顺序规范化 + 仅分流入入口补直连兜底, 两套互不抢占
-export SCRIPT_VERSION="1.79.22"
+export SCRIPT_VERSION="1.79.23"
 export DEFAULT_SNI="www.kyoto-u.ac.jp"
 export WS_EARLY_DATA_SIZE="2560"
 export WS_EARLY_DATA_HEADER="Sec-WebSocket-Protocol"
@@ -3703,13 +3705,16 @@ _enable_argo_watchdog() {
 }
 
 _disable_argo_watchdog() {
+    # 主脚本与 s 入口共用 Argo 元数据, 两者写入的看门狗行需一起移除
     local job="bash ${SELF_SCRIPT_PATH} keepalive"
-    
-    if crontab -l 2>/dev/null | grep -Fq "$job"; then
+    local others='bash (/usr/local/etc/sx-cf-lite/(singbox|singbox-lite_tunnel)\.sh|/tmp/sb-argo\.[^[:space:]]*) keepalive'
+
+    if crontab -l 2>/dev/null | grep -Fq "$job" \
+        || crontab -l 2>/dev/null | grep -qE "$others"; then
         _info "正在移除后台守护进程..."
-        crontab -l 2>/dev/null | grep -Fv "$job" | crontab -
+        crontab -l 2>/dev/null | grep -Fv "$job" | grep -vE "$others" | crontab -
         local -a _cron_status=("${PIPESTATUS[@]}")
-        if [ "${_cron_status[2]:-1}" -ne 0 ]; then
+        if [ "${_cron_status[3]:-1}" -ne 0 ]; then
             _error "移除守护进程 crontab 失败。"
             return 1
         fi

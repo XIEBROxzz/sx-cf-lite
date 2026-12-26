@@ -5,7 +5,7 @@
 #  用法: bash install.sh            (从 GitHub 下载)
 #        bash install.sh --local <dir>  (从本地目录安装, 测试用)
 #  地基: /usr/local/etc/sx-cf-lite/{singbox,advanced_relay,parser,cf_lite,singbox-lite_tunnel}.sh
-#        + /usr/local/bin/{sx,s} 快捷命令; rules/landing.json 供 [18] 落地规则集在线引用
+#        + /usr/local/bin/{sx,s,x} 快捷命令; rules/landing.json 供 [18] 落地规则集在线引用
 # ─────────────────────────────────────────────────────
 set -u
 
@@ -56,22 +56,39 @@ ln -sf "$DEST/singbox.sh" "$BIN_LINK"
 rm -f /usr/local/bin/s
 cat > /usr/local/bin/s << 'SCEOF'
 #!/bin/sh
-# sx-shortcut-v2: 下载后 bash -n 校验, 失败/损坏回退本地副本
-tmp=$(mktemp /tmp/sb-argo.xXXXXXX) 2>/dev/null
-if [ -n "$tmp" ] && curl -fsSL https://raw.githubusercontent.com/XIEBROxzz/sx-cf-lite/main/singbox-lite_tunnel.sh -o "$tmp" 2>/dev/null && [ -s "$tmp" ] && bash -n "$tmp" 2>/dev/null; then
-    trap 'rm -f "$tmp"' EXIT
+# sx-shortcut-v3: 优先运行已安装的本地副本; 仅本地缺失时才下载
+local_copy=/usr/local/etc/sx-cf-lite/singbox-lite_tunnel.sh
+[ -f "$local_copy" ] && exec bash "$local_copy" "$@"
+tmp=$(mktemp /tmp/sb-argo.XXXXXX) || exit 1
+trap 'rm -f "$tmp"' EXIT
+if curl -fsSL https://raw.githubusercontent.com/XIEBROxzz/sx-cf-lite/main/singbox-lite_tunnel.sh -o "$tmp" && [ -s "$tmp" ] && bash -n "$tmp"; then
     bash "$tmp" "$@"
 else
-    [ -n "$tmp" ] && rm -f "$tmp"
-    echo "[注意] 网络拉取失败或下载内容校验不通过, 使用本地副本" >&2
-    exec bash /usr/local/etc/sx-cf-lite/singbox-lite_tunnel.sh "$@"
+    echo "下载失败且无本地副本, 请检查网络后重试" >&2
+    exit 1
 fi
 SCEOF
 chmod +x /usr/local/bin/s
+rm -f /usr/local/bin/x
+cat > /usr/local/bin/x << 'SCEOF'
+#!/bin/sh
+# sx-shortcut-v3: 优先运行已安装的本地副本; 仅本地缺失时才下载
+local_copy=/usr/local/etc/sx-cf-lite/cf_lite.sh
+[ -f "$local_copy" ] && exec bash "$local_copy" "$@"
+tmp=$(mktemp /tmp/sing-box-cf-lite.XXXXXX) || exit 1
+trap 'rm -f "$tmp"' EXIT
+if curl -fsSL https://raw.githubusercontent.com/XIEBROxzz/sx-cf-lite/main/cf_lite.sh -o "$tmp" && [ -s "$tmp" ] && bash -n "$tmp"; then
+    bash "$tmp" "$@"
+else
+    echo "下载失败且无本地副本, 请检查网络后重试" >&2
+    exit 1
+fi
+SCEOF
+chmod +x /usr/local/bin/x
 echo ""
 echo "  ✓ SX-CF-lite 安装完成"
 echo "  组件目录: $DEST"
-echo "  快捷命令: sx / s  (若提示找不到命令, 重新登录 shell 即可)"
+echo "  快捷命令: sx / s / x  (若提示找不到命令, 重新登录 shell 即可)"
 # SX: 安装完成后自动安装/更新 sing-box 最新稳定版内核 (等同菜单 [15] 选项 1)
 echo ""
 echo "  ---------- install sing-box core ----------"

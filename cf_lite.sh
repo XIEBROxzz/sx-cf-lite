@@ -1583,7 +1583,7 @@ ensure_shortcut() {
     local target="/usr/local/bin/x"
     # 已是当前版壳 (带 v2 标记: 下载后 bash -n 校验 + 回退本地副本) 则跳过；
     # 否则（旧版无标记/指向别处）一律重写，避免一直拉到旧脚本或旧壳永不更新
-    if [[ -f "$target" ]] && grep -q "sx-shortcut-v2" "$target" && grep -q "XIEBROxzz/sx-cf-lite" "$target"; then
+    if [[ -f "$target" ]] && grep -q "sx-shortcut-v3" "$target" && grep -q "XIEBROxzz/sx-cf-lite" "$target"; then
         return
     fi
     # 注意: 旧 target 可能是软链——直接 cat> 会顺着软链写脏目标文件, 必须先摘掉链接
@@ -1591,18 +1591,15 @@ ensure_shortcut() {
     # POSIX 兼容的临时文件方式（避免 dash 不支持进程替换），保证任何发行版都能跑
     cat > "$target" << 'SCEOF'
 #!/bin/sh
-# sx-shortcut-v2: 下载后 bash -n 校验, 失败/损坏回退本地副本
-tmp=$(mktemp /tmp/sing-box-cf-lite.xXXXXXX) 2>/dev/null
-if [ -n "$tmp" ] && curl -fsSL https://raw.githubusercontent.com/XIEBROxzz/sx-cf-lite/main/cf_lite.sh -o "$tmp" 2>/dev/null && [ -s "$tmp" ] && bash -n "$tmp" 2>/dev/null; then
-    trap 'rm -f "$tmp"' EXIT
+# sx-shortcut-v3: 优先运行已安装的本地副本; 仅本地缺失时才下载
+local_copy=/usr/local/etc/sx-cf-lite/cf_lite.sh
+[ -f "$local_copy" ] && exec bash "$local_copy" "$@"
+tmp=$(mktemp /tmp/sing-box-cf-lite.XXXXXX) || exit 1
+trap 'rm -f "$tmp"' EXIT
+if curl -fsSL https://raw.githubusercontent.com/XIEBROxzz/sx-cf-lite/main/cf_lite.sh -o "$tmp" && [ -s "$tmp" ] && bash -n "$tmp"; then
     bash "$tmp" "$@"
-elif [ -f /usr/local/etc/sx-cf-lite/cf_lite.sh ]; then
-    [ -n "$tmp" ] && rm -f "$tmp"
-    echo "[注意] 网络拉取失败或下载内容校验不通过, 使用本地副本" >&2
-    exec bash /usr/local/etc/sx-cf-lite/cf_lite.sh "$@"
 else
-    [ -n "$tmp" ] && rm -f "$tmp"
-    echo "下载主脚本失败且无本地副本，请检查网络后重试" >&2
+    echo "下载失败且无本地副本, 请检查网络后重试" >&2
     exit 1
 fi
 SCEOF

@@ -281,6 +281,84 @@ _check_port_in_config() {
 }
 
 # 综合端口冲突检测：系统监听、主配置、中转配置统一检查。
+_check_port_in_xray_config() {
+    local port="$1" proto="${2:-tcp}"
+    local xray_config="/usr/local/etc/xray/config.json"
+    [ -s "$xray_config" ] || return 1
+    jq -e --argjson port "$port" --arg proto "$proto" '
+        def transports:
+            ((.streamSettings.network // .settings.network // "tcp") | ascii_downcase) as $network
+            | if ($network == "quic" or $network == "udp") then ["udp"]
+              elif ($network == "tcp,udp" or $network == "tcp+udp") then ["tcp", "udp"]
+              elif .protocol == "shadowsocks" then ["tcp", "udp"]
+              else ["tcp"] end;
+        .inbounds[]?
+        | select((.port | tonumber?) == $port)
+        | select(transports | index($proto) != null)
+    ' "$xray_config" >/dev/null 2>&1
+}
+
+_check_port_in_pf_metadata() {
+    local port="$1" proto="${2:-tcp}"
+    local pf_meta="${SINGBOX_DIR}/relay_pf.json"
+    [ -s "$pf_meta" ] || return 1
+    jq -e --arg port "$port" --arg proto "$proto" '
+        to_entries[]?
+        | select(.key == $port)
+        | (.value.network // "tcp") as $network
+        | select($network == $proto or $network == "tcp+udp")
+    ' "$pf_meta" >/dev/null 2>&1
+}
+
+_find_udp_hop_conflict_in_range() {
+    local start="$1" end="$2" exclude_tag="${3:-}"
+    local conflict=""
+    if [ -f "$METADATA_FILE" ]; then
+        conflict=$(jq -r --argjson start "$start" --argjson end "$end" --arg exclude "$exclude_tag" '
+            to_entries[]
+            | select(.key != $exclude)
+            | select(.value.portHopping)
+            | (.value.portHopping | capture("^(?<start>[0-9]+)-(?<end>[0-9]+)$")?) as $range
+            | select($range != null)
+            | ($range.start | tonumber) as $other_start
+            | ($range.end | tonumber) as $other_end
+            | select($start <= $other_end and $end >= $other_start)
+            | [
+                .key,
+                (.value.name // .key),
+                .value.portHopping,
+                ("主HY2/" + (.value.portHoppingMode // "unknown"))
+              ]
+            | @tsv
+        ' "$METADATA_FILE" 2>/dev/null | head -n 1)
+        [ -n "$conflict" ] && { echo "$conflict"; return 0; }
+    fi
+
+    local relay_links="${SINGBOX_DIR}/relay_links.json"
+    if [ -f "$relay_links" ]; then
+        conflict=$(jq -r --argjson start "$start" --argjson end "$end" --arg exclude "$exclude_tag" '
+            to_entries[]
+            | select(.key != $exclude)
+            | select(.value.port_hopping)
+            | (.value.port_hopping | capture("^(?<start>[0-9]+)-(?<end>[0-9]+)$")?) as $range
+            | select($range != null)
+            | ($range.start | tonumber) as $other_start
+            | ($range.end | tonumber) as $other_end
+            | select($start <= $other_end and $end >= $other_start)
+            | [
+                .key,
+                (.value.node_name // .key),
+                .value.port_hopping,
+                "中转HY2/nftables"
+              ]
+            | @tsv
+        ' "$relay_links" 2>/dev/null | head -n 1)
+        [ -n "$conflict" ] && { echo "$conflict"; return 0; }
+    fi
+
+    return 1
+}
+
 _check_port_conflict() {
     local port="$1" requested_proto="${2:-tcp}" silent="${3:-false}" exclude_tag="${4:-}"
     if [[ ! "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
@@ -303,12 +381,26 @@ _check_port_conflict() {
             source="主 sing-box 配置"
         elif _check_port_in_singbox_file "${SINGBOX_DIR}/relay.json" "$port" "$proto" ""; then
             source="中转 relay.json"
+        elif _check_port_in_xray_config "$port" "$proto"; then
+            source="Xray 配置"
+        elif _check_port_in_pf_metadata "$port" "$proto"; then
+            source="端口转发规则"
         elif _check_port_occupied "$port" "$proto"; then
             source="系统监听"
         fi
         if [ -n "$source" ]; then
             [ "$silent" != "true" ] && _error "${proto^^} 端口 ${port} 已被${source}占用。"
             return 0
+        fi
+        if [ "$proto" = "udp" ]; then
+            local hop_conflict
+            hop_conflict=$(_find_udp_hop_conflict_in_range "$port" "$port" "$exclude_tag")
+            if [ -n "$hop_conflict" ]; then
+                local c_tag c_name c_range c_mode
+                IFS=$'\t' read -r c_tag c_name c_range c_mode <<< "$hop_conflict"
+                [ "$silent" != "true" ] && _error "UDP 端口 ${port} 落在已有 HY2 端口跳跃范围 ${c_range} 内（${c_name}, ${c_tag}, ${c_mode}）。"
+                return 0
+            fi
         fi
     done
     return 1
@@ -3163,68 +3255,6 @@ _view_log() {
     fi
 }
 
-_uninstall() {
-    _warning "！！！警告！！！"
-    _warning "本操作将停止并禁用 sing-box 服务，"
-    _warning "删除所有相关文件 (包括二进制、脚本、别名及配置文件)。"
-
-    echo ""
-    echo "即将删除以下内容："
-    echo -e "  ${RED}-${NC} 主配置与脚本目录: ${SINGBOX_DIR}"
-    echo -e "  ${RED}-${NC} sing-box 二进制: ${SINGBOX_BIN}"
-    echo -e "  ${RED}-${NC} yq 二进制: ${YQ_BINARY}"
-    [ -f "${CLOUDFLARED_BIN}" ] && echo -e "  ${RED}-${NC} cloudflared 二进制: ${CLOUDFLARED_BIN}"
-    echo -e "  ${RED}-${NC} 系统别名: /usr/local/bin/sb"
-    echo -e "  ${RED}-${NC} 管理脚本: ${SELF_SCRIPT_PATH}"
-    echo ""
-
-    read -p "$(echo -e ${YELLOW}"确定要执行卸载吗? (y/N): "${NC})" confirm_main
-    [[ "$confirm_main" != "y" && "$confirm_main" != "Y" ]] && _info "卸载已取消。" && return
-
-    _disable_argo_watchdog 2>/dev/null || true
-    _stop_all_argo_tunnels 2>/dev/null || true
-
-    _manage_service "stop" >/dev/null 2>&1 || true
-    if [ "$INIT_SYSTEM" == "systemd" ]; then
-        systemctl disable --now sing-box >/dev/null 2>&1 || true
-    elif [ "$INIT_SYSTEM" == "openrc" ]; then
-        rc-service sing-box stop >/dev/null 2>&1 || true
-        rc-update del sing-box default >/dev/null 2>&1 || true
-    fi
-    rm -f /etc/systemd/system/sing-box.service /etc/init.d/sing-box "$PID_FILE"
-    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-        systemctl daemon-reload >/dev/null 2>&1 || true
-        systemctl reset-failed sing-box.service >/dev/null 2>&1 || true
-    fi
-
-    # 先用元数据+已存凭据清理云端固定隧道与 DNS 记录 (必须在删除配置目录之前)
-    _info "正在清理 Cloudflare 云端固定隧道资源..."
-    if [ -f "$ARGO_METADATA_FILE" ]; then
-        while IFS= read -r _mtag; do
-            [[ -n "$_mtag" ]] && _cf_remove_for_node_key "$_mtag" 2>/dev/null || true
-        done < <(jq -r 'keys[]' "$ARGO_METADATA_FILE" 2>/dev/null)
-    fi
-
-    _info "正在清理运行规则与配置文件..."
-    _remove_log_cleanup
-
-    rm -f "${CLOUDFLARED_BIN}" "$RUNTIME_DIR"/argo-*.pid "$RUNTIME_DIR"/argo-keepalive.lock
-    rm -f /tmp/singbox_argo_*.pid /tmp/singbox_argo_*.log
-    rm -f "${ARGO_LOG_FILE}" /var/log/singbox_argo_*.log
-    rm -rf /etc/cloudflared
-
-    rm -rf "${SINGBOX_DIR}"
-    rm -f "${LOG_FILE}"
-
-    rm -f "/usr/local/bin/sb"
-    rm -f "${SINGBOX_BIN}" "${YQ_BINARY}"
-
-    rmdir "$RUNTIME_DIR" >/dev/null 2>&1 || true
-
-    _success "清理完成。脚本已自毁。再见！"
-    [ -f "${SELF_SCRIPT_PATH}" ] && rm -f "${SELF_SCRIPT_PATH}"
-    exit 0
-}
 
 _initialize_config_files() {
     mkdir -p ${SINGBOX_DIR}

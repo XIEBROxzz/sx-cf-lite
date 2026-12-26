@@ -721,15 +721,19 @@ _parse_hysteria2_uri() {
         *) _fatal "Hysteria2 insecure 参数仅允许 0 或 1" ;;
     esac
     if [[ -n "$pin" ]]; then
+        # 兼容 openssl 默认输出的冒号分隔指纹 (AB:CD:...)
+        if [[ "$pin" =~ ^([0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2}$ ]]; then
+            pin="${pin//:/}"
+        fi
         if [[ "$pin" =~ ^[0-9A-Fa-f]{64}$ ]]; then
             # SX: pinSHA256 官方格式 = 叶证书 DER 的 SHA256 hex
             # (openssl x509 -fingerprint -sha256), 不是公钥 SPKI 哈希。
             # sing-box 的 certificate_public_key_sha256 要的是 SPKI 的
             # base64, 两者不可互转; 把 DER hex 塞进去永远校验失败。
-            # sing-box 无法验 DER pin, 只能丢弃并跳过 CA 校验
-            # (与 insecure=1 的既有处理一致, 自签证书轮换也不失配)。
+            # sing-box 无法验 DER pin。仅当链接本身声明 insecure=1 时丢弃;
+            # 否则拒绝导入, 不替用户静默关闭证书校验。
+            [[ "$insecure" == "true" ]] || _fatal "Hysteria2 证书指纹 (pinSHA256) 无法由 sing-box 校验: CA 证书请删除 pinSHA256 参数; 自签证书且接受不校验请显式加 insecure=1"
             pin=""
-            insecure="true"
         elif [[ "$pin" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
             # SX: 个别面板 (如 s-ui) 把 SPKI base64 写进 pinSHA256,
             # 这种正好是 sing-box certificate_public_key_sha256 的格式。
