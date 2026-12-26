@@ -1218,7 +1218,7 @@ _validate_imported_outbound() {
             and (.tls.server_name | type == "string" and length > 0)
             and (.tls.insecure | type == "boolean")
             and (.tls.alpn | type == "array" and (index("h3") != null))
-            and (.tls.certificate_public_key_sha256? == null or (.tls.certificate_public_key_sha256 | type == "string" and test("^[0-9A-Fa-f]{64}$")))
+            and (.tls.certificate_public_key_sha256? == null or (.tls.certificate_public_key_sha256 | (if type == "array" then length > 0 and all(.[]; test("^[A-Za-z0-9+/]{43}=$")) else test("^[A-Za-z0-9+/]{43}=$") end)))
         elif $mode == "tuic" then
             only_keys(["type","tag","server","server_port","uuid","password","congestion_control","udp_relay_mode","tls"])
             and .type == "tuic"

@@ -22,6 +22,12 @@ umask 077
 #     1.3: 进阶转发添加完成后按任意键返回菜单 (方向键不会串到下一次菜单输入)
 #     1.4: 修复 [5] 删除落地节点永远失败 (jq 过滤器少引号 → relay/0 is not defined);
 #          落地关系/对接列表改显示自定义节点名; 校验失败时打印 sing-box 原话
+#     1.79.22: HY2 pin 格式澄清/修复: 分享链接 pinSHA256 官方格式就是叶证书 DER
+#           指纹 hex (openssl x509 -fingerprint -sha256), 生成端原本就对, 不改;
+#           错在 parser 把 DER hex 塞进 sing-box certificate_public_key_sha256
+#           (那字段要公钥 SPKI 的 base64, 不可互转, 塞进去永远校验失败) ——
+#           改为 DER pin 丢弃+insecure, base64 SPKI pin 才映射该字段(数组);
+#           advanced_relay 校验同步改认 base64 SPKI。
 #     1.79.21: GitHub API 限流兜底 (NAT 共享出口 IP 额度被打光时 api.github.com 返回 403,
 #           yq/sing-box/cloudflared 装不上): 查最新版 tag 改走 releases/latest 重定向,
 #           sing-box/cloudflared 的 SHA256 改从 expanded_assets 页面解析, 解析不到仍拒绝安装,
@@ -288,7 +294,7 @@ umask 077
 #     1.6: 规则整理时 reject 规则恒排第一 (供"拒绝 QUIC"这类动作规则常驻); 绑定入口不再删 reject 规则
 #     1.5: 进阶转发菜单重排 (8=分流管理 / R=清空 / 9=WARP / 10=端口转发, 四组分区);
 #          中转规则与 WARP 接管规则顺序规范化 + 仅分流入入口补直连兜底, 两套互不抢占
-export SCRIPT_VERSION="1.79.21"
+export SCRIPT_VERSION="1.79.22"
 export DEFAULT_SNI="www.kyoto-u.ac.jp"
 export WS_EARLY_DATA_SIZE="2560"
 export WS_EARLY_DATA_HEADER="Sec-WebSocket-Protocol"

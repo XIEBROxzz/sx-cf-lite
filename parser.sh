@@ -721,9 +721,23 @@ _parse_hysteria2_uri() {
         *) _fatal "Hysteria2 insecure 参数仅允许 0 或 1" ;;
     esac
     if [[ -n "$pin" ]]; then
-        [[ "$pin" =~ ^[0-9A-Fa-f]{64}$ ]] || _fatal "Hysteria2 pinSHA256 必须为 64 位十六进制"
-        # SX: insecure=1 时丢弃 pin —— sing-box 设置 pin 后强制校验(即使 insecure), 自签证书轮换会失配
-        [[ "$insecure" == "true" ]] && pin=""
+        if [[ "$pin" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+            # SX: pinSHA256 官方格式 = 叶证书 DER 的 SHA256 hex
+            # (openssl x509 -fingerprint -sha256), 不是公钥 SPKI 哈希。
+            # sing-box 的 certificate_public_key_sha256 要的是 SPKI 的
+            # base64, 两者不可互转; 把 DER hex 塞进去永远校验失败。
+            # sing-box 无法验 DER pin, 只能丢弃并跳过 CA 校验
+            # (与 insecure=1 的既有处理一致, 自签证书轮换也不失配)。
+            pin=""
+            insecure="true"
+        elif [[ "$pin" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+            # SX: 个别面板 (如 s-ui) 把 SPKI base64 写进 pinSHA256,
+            # 这种正好是 sing-box certificate_public_key_sha256 的格式。
+            # insecure=1 时仍丢弃, 避免证书轮换后强制校验失配。
+            [[ "$insecure" == "true" ]] && pin=""
+        else
+            _fatal "Hysteria2 pinSHA256 必须为 64 位十六进制 (证书指纹) 或 base64 SPKI 哈希"
+        fi
     fi
 
     obfs_json="null"
@@ -744,7 +758,7 @@ _parse_hysteria2_uri() {
         '{type:"hysteria2",tag:"proxy",server:$server,server_port:$port,password:$password}
             + (if $obfs != null then {obfs:$obfs} else {} end)
             + {tls:({enabled:true,server_name:$sni,insecure:$insecure,alpn:["h3"]}
-                + (if $pin != "" then {certificate_public_key_sha256:$pin} else {} end))}'); then
+                + (if $pin != "" then {certificate_public_key_sha256:[$pin]} else {} end))}'); then
         _fatal "生成 Hysteria2 outbound 失败"
     fi
     printf '%s\n' "$output"
